@@ -1,0 +1,6 @@
+# macOS
+.DS_Store
+._*
+
+# Build-Ausgabe des Installers (installer/build_pkg.sh baut sie neu)
+dist/

@@ -1,0 +1,302 @@
+# MA3 Timecode Sync
+
+Timecode-Workflow zwischen Reaper und grandMA3:
+
+- **Main-Sequenz aus Markern:** Jeder Reaper-Marker wird ein Cue (Name = Marker-Name). Im Timecode setzt ein
+  Main-Track pro Marker ein Go+ (oder Goto) mit fester Cue-Destination.
+- **Bumps aus MIDI:** Jede Notennummer gehört zu einer Sequenz mit einem festen Trigger:
+
+  | Trigger | Note-Start | Note-Ende |
+  |---|---|---|
+  | Top, Go+, Goto (mit Ziel-Cue), On, Off, Toggle | Press | – |
+  | Temp, Flash, Swop | Press | Release |
+
+- **Eigene Verbindung:** Reaper und MA sprechen über einen eigenen UDP-Socket (JSON), nicht über OSC.
+  MA bestätigt jeden Sync, fehlende Pakete werden nachgefordert, und Reaper bekommt die Sequenz- und Timecode-Namen
+  aus der Show zur Auswahl.
+- **Live:** Jede Änderung in Reaper (Marker, Noten, Zuordnung) ist nach etwa einer halben Sekunde in MA.
+- **Follow-Cues:** Ein Marker „Hit++“ wird Cue „Hit“ (z. B. 11) plus Follow-Cue „++Hit“ direkt dahinter (11.1;
+  ist 11.1 belegt 11.01, dann 11.001 – immer vor dem nächsten Cue).
+- **Art-Net-Timecode:** Reaper sendet beim Abspielen Art-Net-Timecode (OpTimeCode) und – optional – im Stopp jede
+  Cursor-Position, sodass MA beim Springen in der Timeline mitgeht.
+- **Pro Song-Projekt:** Timecode, Main-Sequenz, Bumps, Live und Bildrate werden im jeweiligen Reaper-Projekt gespeichert;
+  beim Wechsel zwischen Songs (Projekt-Tabs oder Öffnen) lädt das Skript automatisch die passenden Einstellungen.
+- **Projekt-ID und Schutz:** Jedes Projekt hat eine eindeutige ID, die in seinen MA-Objekten hinterlegt ist. Ein Projekt
+  kann die Objekte eines anderen nicht verändern, außer man übernimmt sie ausdrücklich.
+- **Namen:** Aus dem Projektnamen „Opening“ werden Timecode „Opening“, „Main - Opening“ und „Clap - Opening“; der
+  Projektname steht immer hinten.
+- **Tag:** Pro Projekt optional ein Tag (z. B. „Opening“), den jede Sequenz des Projekts in MA bekommt.
+
+```
+Reaper  MA3_TimecodeSync.lua  ──UDP 9300 (JSON)──▶  grandMA3  Plugin "ReaperSync"
+        Marker, Noten, GUI     ◀── Status, Listen ──  Cues, Timecode-Tracks
+```
+
+## Installation
+
+### grandMA3 (Konsole oder onPC, getestet mit 2.5.1)
+
+1. `grandma3/ReaperSync.xml` und `grandma3/ReaperSync.lua` nach `gma3_library/datapools/plugins/` kopieren
+   (onPC auf dem Mac: `~/MALightingTechnology/gma3_library/datapools/plugins/`; dort liegen sie schon).
+2. In MA importieren: `Import Plugin <Nr> /File "ReaperSync.xml"`
+3. `Plugin "ReaperSync"` öffnet den **Netzwerk-Dialog** (eigenes MA-Fenster):
+   - **Status:** läuft/gestoppt, gebundene Adresse, letzter Kontakt von Reaper. Aktualisiert sich live.
+   - **Interface:** antippen; „Alle Interfaces“ (0.0.0.0), die gefundenen Netzwerk-Adressen oder
+     „Nur dieser Rechner“ (127.0.0.1)
+   - **Eigene IP (optional):** überschreibt die Auswahl, falls ein Interface nicht in der Liste auftaucht
+   - **Port:** Standard 9300
+   - **Nur von Reaper-IP (optional):** dann nimmt MA nur Pakete von diesem Rechner an
+   - **Schlüssel (optional, mindestens 8 Zeichen):** gemeinsamer Schlüssel mit Reaper, siehe *Sicherheit und Betrieb*
+   - Buttons: *Server starten* / *Nur speichern* bzw. bei laufendem Server *Übernehmen* (bindet sofort neu, ohne
+     Neustart) und *Server stoppen*. Fehleingaben werden im Dialog angezeigt; er bleibt dabei offen.
+
+   Die Einstellungen werden in der Show gespeichert (Show-Variablen `ReaperSync_*`). Ist eine neue Adresse belegt,
+   bleibt der Server auf der alten, und die alte Einstellung bleibt gespeichert. Lässt sich das eigene Fenster auf einer
+   MA-Version nicht aufbauen, erscheint dieselbe Abfrage als MessageBox.
+
+   - **Reaper-Macros:** legt drei Macros an, mit denen MA Reaper fernsteuert:
+     *Reaper Play/Pause* (Transport: Play/pause), *Reaper vor* (Fast forward a little bit) und
+     *Reaper zurück* (Rewind a little bit). Sie landen im ersten freien Dreierblock des Macro-Pools; gleichnamige
+     Macros werden aktualisiert statt doppelt angelegt. Die Befehle gehen an den Reaper-Rechner, der sich zuletzt
+     gemeldet hat (das Reaper-Skript muss laufen und verbunden sein).
+
+   Ohne Dialog: `Plugin "ReaperSync" "START"` (z. B. im Startup-Macro), `Plugin "ReaperSync" "STOP"`,
+   `Plugin "ReaperSync" "MACROS"` und die Transport-Befehle `"REAPER PLAYPAUSE"`, `"REAPER FORWARD"`, `"REAPER BACK"`.
+   Nach einem Show-Load muss der Server neu gestartet werden.
+4. **Plugin aktualisieren:** erst `Plugin "ReaperSync" "STOP"`, dann neu importieren.
+   Wird eine neue Version importiert, während der Server läuft, hinterlässt MA ein totes Plugin-Objekt: Aufrufe
+   bewirken nichts mehr bzw. melden „no reference to main function found“. Dann hilft `Delete Plugin <Nr>` und
+   neu importieren. Ab Plugin 2.1.0 beendet sich der alte Server in diesem Fall selbst und gibt den Port frei;
+   vorher blieb der Port bis zum Neustart von onPC/Konsole belegt.
+5. **onPC:** Unter Menu → Network muss das *MA-Net Interface* gesetzt sein, sonst gibt MA keine Netzwerk-Ports frei.
+
+### Reaper (Mac-Installer)
+
+1. Installiere **ReaImGui** über ReaPack (Extensions → ReaPack → Browse packages → „ReaImGui“).
+2. Beende REAPER.
+3. Öffne `dist/MA3-Timecode-Sync-<Version>.pkg`.
+   - Das Paket ist nicht signiert. Meldet macOS „nicht verifizierter Entwickler“, öffne *Systemeinstellungen →
+     Datenschutz & Sicherheit* und klicke **Dennoch öffnen**.
+4. Folge dem Installer. Er braucht kein Administrator-Passwort und installiert nur für den angemeldeten Benutzer:
+   - Script, Module und **LuaSocket** (Universal-Build für Intel und Apple Silicon) nach
+     `~/Library/Application Support/REAPER/Scripts/grandMA3 TimecodeTools/`
+   - das grandMA3-Plugin und dieses README nach `~/Library/Application Support/MA3 Timecode Sync/`
+   - bei vorhandenem grandMA3 onPC zusätzlich das Plugin nach `~/MALightingTechnology/gma3_library/datapools/plugins/`
+   - die REAPER-Aktion „Custom: MA3_TimecodeSync.lua“ (nur wenn REAPER beendet ist; vorher Sicherung von
+     `reaper-kb.ini`)
+5. Starte REAPER und die Aktion. Fehlt sie, lade das Script über **Actions → New action → Load ReaScript…**.
+
+Das Protokoll steht in `~/Library/Application Support/MA3 Timecode Sync/install.log`.
+Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
+
+**Ohne Installer:** Script über **Load ReaScript…** laden. LuaSocket sucht das Script in dieser Reihenfolge:
+`lib/` neben dem Script, *MA Tools MArkers* (`Scripts/MArkers/v7/requirements`), ReaPack-Paket „Mavriq Lua Sockets“
+(`Scripts/Mavriq ReaScript Repository/Various/Mavriq-Lua-Sockets/`).
+
+## Benutzung
+
+0. **Projekt** oben eintragen, z. B. „Opening“. Vorbelegt ist der Dateiname. Neue Projekte haben keinen
+   Ziel-Timecode und Live aus; gesendet wird erst, wenn ein Timecode gewählt ist.
+1. Verbindungsanzeige oben rechts anklicken und die IP der Konsole eintragen (onPC auf demselben Rechner: `127.0.0.1`).
+   Sobald das Plugin läuft, steht dort „MA · <Show>“.
+2. **Timecode** wählen: aus der MA-Liste per Suche, oder eine freie Nummer eintippen (dann wird er angelegt).
+   Im Tab **Timecode**, pro Song gespeichert:
+   - **TC-Slot:** *Unverändert* (MA-Einstellung bleibt), *Internal*, *Selected* oder *Slot 1–16*
+   - **Offset:** *Unverändert*, *Startzeit* (TC-Start aus Reaper: LTC-Item, Projekt-Offset oder manuelle Startzeit)
+     oder *Eigener* (hh:mm:ss:ff). Weicht der Offset in MA vom TC-Start in Reaper ab, werden die Event-Zeiten passend
+     verschoben. Die Sync-Meldung nennt den gesetzten Slot und Offset; ließ sich etwas nicht setzen, gibt es einen Hinweis.
+3. **Main** (Tab): Sequenz wählen (vorhanden oder neue Nummer) und Trigger Go+ oder Goto.
+4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer) und den Trigger setzen. Bei Goto zusätzlich
+   die Ziel-Cue-Nummer. Noten ohne Sequenz oder Trigger werden ignoriert.
+5. **Sync** klicken oder **Live** einschalten. Die Statuszeile darunter zeigt, ob MA aktuell ist; die volle Meldung des
+   letzten Syncs erscheint beim Darüberfahren.
+
+Alle Song-Einstellungen werden im Reaper-Projekt gespeichert (Projekt speichern nicht vergessen). IP/Port der MA-Verbindung und die Art-Net-Ziele gelten global für alle Songs.
+
+### Tag
+
+Im Tab **Einstellungen** unter *Namen und Tag in MA* einen Tag eintragen (oder mit „= Projektname“ übernehmen). Beim
+nächsten Sync legt das Plugin den Tag im Tag-Pool an, falls es ihn noch nicht gibt, und weist ihn der Main-Sequenz und
+allen Bump-Sequenzen des Projekts zu. Andere Tags an den Sequenzen bleiben. Wird der Tag geändert oder geleert, entfernt
+das Plugin den bisherigen Projekt-Tag von diesen Sequenzen; bei einer Übernahme durch ein anderes Projekt ersetzt dessen
+Tag den alten. Der Tag selbst bleibt im Tag-Pool stehen.
+
+### Mehrere Projekte und Tabs
+
+- Es läuft **eine** Skript-Instanz, sie folgt dem aktiven Tab. Hintergrund-Tabs senden nichts, ein reiner Tab-Wechsel
+  sendet ebenfalls nichts. Live ist pro Projekt gespeichert und kann also je Tab anders stehen.
+- **Fremde Ziele:** Zeigt ein Projekt auf einen Timecode oder eine Sequenz eines anderen Projekts, lehnt das Plugin den
+  ganzen Sync ab und ändert nichts, z. B. „Timecode 1 gehört zu Opening“. Live geht dabei aus. Der Button
+  **Für „Projekt“ übernehmen** ändert den Besitzer ausdrücklich. Tracks des alten Besitzers im Timecode bleiben stehen.
+- Auch ein Timecode mit Events oder eine Main-Sequenz mit Cues, die noch keinem Projekt gehören, werden erst nach dieser
+  Übernahme beschrieben. Eine Main-Sequenz, deren Cues schon zu den Markern dieses Projekts gehören, läuft ohne Rückfrage
+  durch; das gilt auch für Bump-Sequenzen ohne Besitzer.
+- **Eine Bump-Sequenz gehört genau einem Projekt.** Sollen zwei Songs dieselbe Sequenz nutzen, wechselt sie mit jeder
+  Übernahme den Besitzer.
+- **Ältere Projekte** ohne ID melden „Einstellungen prüfen“ und senden nichts, bis **Einstellungen stimmen** geklickt ist.
+- **Kopien:** Liegt die Datei woanders als beim letzten Speichern („Speichern unter“, Finder-Kopie, verschoben), fragt das
+  Skript: **Neuer Song** (neue ID, keine Ziele, Bump-Trigger bleiben als Vorlage) oder **Dasselbe Projekt**.
+
+### Art-Net-Timecode
+
+Oben mit dem Schalter **Art-Net** einschalten; daneben läuft dann die aktuelle Zeit mit.
+Im Tab **Timecode** unter *Art-Net senden*:
+- **Ziel:** MA-IP (aus der Verbindung), Broadcast (z. B. `2.255.255.255` oder `192.168.1.255`) oder eigene IP; Port 6454
+- **Bildrate:** Auto (aus dem LTC-Item bzw. Projekt) oder fest 24 / 25 / 29,97 DF / 30 – pro Song gespeichert
+- **Im Stopp die Cursor-Position senden:** Jede Cursor-Bewegung im Stopp wird als einzelnes Timecode-Paket gesendet
+- Zeit = Reaper-Position + TC-Start (LTC-Item, Projekt-Offset oder manuell). Beim Abspielen geht ein Paket pro Frame
+  raus, zusätzlich jede Sekunde ein Lebenszeichen.
+
+In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem Slot zuweisen.
+
+## Was in MA passiert
+
+**Timecode**
+- Gibt es ihn schon, sucht das Plugin pro Sequenz den Track, dessen Target diese Sequenz ist (in beliebiger
+  TrackGroup), und ersetzt nur dessen Cmd-Events. Andere TrackGroups, Tracks, Subtracks, Marker, Namen und alle
+  Timecode-Einstellungen bleiben unverändert.
+- Sequenzen ohne passenden Track bekommen einen neuen Track in der TrackGroup „Reaper“.
+- Gibt es den Timecode noch nicht, wird er mit Offset (TC-Start aus dem LTC-Item in Reaper) und Dauer angelegt.
+- Weicht der *Offset TC Slot* eines vorhandenen Timecodes von Reaper ab, werden die Zeiten passend verschoben
+  (mit Hinweis).
+- Fällt eine Sequenz aus der Zuordnung, wird ihr Track beim nächsten Sync geleert, aber nur, wenn der Track die
+  Projekt-ID dieses Projekts trägt; der Track selbst bleibt stehen. Tracks älterer Versionen (Notiz `ReaperSync` ohne
+  ID) werden nie automatisch geleert, weil sie zu jedem Projekt gehören können.
+- Gibt es für eine Sequenz einen eigenen Track und zusätzlich einen von Hand angelegten, wird nur der eigene befüllt.
+
+**Besitz und Namen**
+- Timecode, Sequenzen und Tracks tragen in der Notiz `[ReaperSync:<ID>|<Projekt>|<Name>|<Tag>]`. Eigener Notiztext
+  bleibt daneben erhalten. Die Zeile nicht von Hand ändern, sie ist der Schutz.
+- MA entfernt beim Benennen still die Zeichen `. ; * , \ | { } & $ ? ~` (aus „Hit 1.5“ wird „Hit 15“). Das Plugin
+  bereinigt Namen vorher genauso, damit sie nicht bei jedem Sync erneut gesetzt werden.
+- Ein Objekt wird nur umbenannt, solange es den MA-Standardnamen, den früheren reinen Notennamen oder den zuletzt vom
+  Projekt vergebenen Namen trägt. So zieht beim Umbenennen des Projekts alles mit, und von Hand vergebene Namen bleiben.
+  **Alle Namen neu setzen** (Einstellungen) überschreibt auch diese.
+- Ist ein Name in MA schon vergeben, macht MA ihn eindeutig („Laser#2“); die Sync-Meldung weist einmal darauf hin.
+  Danach bleibt der Name so, bis **Alle Namen neu setzen** es erneut versucht.
+- Beim Umstieg auf das Schema „Name - Projekt“ (Plugin 3.1) ziehen die vom Plugin vergebenen Namen beim nächsten Sync
+  von selbst um, z. B. „Opening - Main“ → „Main - Opening“.
+
+**Main-Sequenz**
+- Jeder Cue trägt die Notiz `RS:<Marker-ID>` und ist so dauerhaft an seinen Reaper-Marker gekoppelt:
+  - Marker **umbenannt** → derselbe Cue wird umbenannt.
+  - Marker **verschoben** → nur das Timecode-Event wandert, der Cue bleibt.
+  - Marker **neu** → neuer Cue an der passenden Stelle, ohne andere umzunummerieren (z. B. 1.1 zwischen 1 und 2).
+  - Marker **gelöscht** → der Cue bleibt stehen (er könnte programmiert sein) und wird als „verwaist“ gemeldet.
+- Cues werden per Lua angelegt, nicht per `Store`. Ein gefüllter Programmer wird also nie in einen Cue gespeichert.
+- Neue Sequenzen werden ebenfalls nur per Lua leer angelegt, nie per `Store`. Klappt das nicht, gibt es einen Hinweis.
+  Eine Bump-Sequenz heißt „Note - Projekt“ mit dem Notennamen aus dem Skript (Reaper-Notenname, z. B.
+  „Boom1-3 - Opening“). Die Sync-Meldung nennt benannte Objekte.
+- **Follow-Cues:** Marker „Name++“ → Cue „Name“ + Follow-Cue „++Name“ (Trigger *Follow*), Nummer: Cue + 0.1, sonst
+  + 0.01, sonst + 0.001 – frei und vor dem nächsten Cue. Der Follow-Cue ist über die Notiz `RS:<Marker-ID>+F`
+  gekoppelt; Umbenennen ändert auch ihn. Fällt das „++“ weg, bleibt er stehen (verwaist). Im Timecode feuert nur der
+  Haupt-Cue; der Follow-Cue läuft automatisch danach.
+- Marker, deren Name mit `#` beginnt, werden ignoriert (abschaltbar).
+
+## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
+
+- Unit-Tests: `lua tests/test_v2.lua` (Kernlogik, Plugin, Follow-Cues, Netzwerk-Dialog, Neu-Binden, Reaper-Macros und
+  Transport, Namen, TC-Slot/Offset, Projekt-Besitz, Tags, Eingabeprüfung, UDP-Grenzen, Schlüssel; 319 Checks) und
+  `lua tests/test_artnet.lua` (Art-Net-Paket, 24/25/30 fps, 29,97 Drop-Frame; 18 Checks)
+- Reaper (isolierte Instanz, AMG-Projekt): Art-Net im Stopp bei Cursor-Sprüngen je ein Paket, beim Abspielen ein Paket
+  pro Frame (47 Frames in 1,92 s, EBU 25); Song-Wechsel zwischen zwei Projekt-Tabs ohne Vermischung
+- Reaper-Fernsteuerung mit nachgebautem MA-Server: Play/Pause startet, „vor“/„zurück“ springen, Play/Pause pausiert
+- Reaper (isolierte Instanz, zwei Tabs): Live je Tab verschieden, Tab-Wechsel sendet nichts, Projekt im vorhandenen Tab
+  öffnen übernimmt nichts und ändert nichts, Kopie und Altprojekt sind gesperrt
+- onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
+  Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
+  bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt
+- TC-Slot in onPC 2.5.1.1 an der MA-Oberfläche abgelesen (Wert → Anzeige → gelesener Wert): -2 → No Slot → 254,
+  -1 → Internal → 255, 0 → Selected (angezeigt als „<TCSlot 1>“) → 256, n → TCSlot n → n, bis 16. Namen wie „Internal“
+  ignoriert MA beim Setzen.
+- Netzwerk-Dialog in onPC 2.5.1.1: Interface-Auswahl, Bindung nur an 10.188.194.163:9301 (127.0.0.1 antwortet dann
+  nicht), Fehlermeldung bei ungültigem Port, Neu-Binden auf 0.0.0.0:9300 im laufenden Betrieb, Status mit letztem
+  Reaper-Kontakt; Import über laufendes Plugin: alter Server beendet sich und gibt den Port frei.
+- Live in onPC (Test-Show) mit dem echten AMG-Reveal-Projekt über die Reaper-Oberfläche:
+  - 57 Marker → Cues, 13 Bump-Sequenzen, 542 Events, MA bestätigt 542/542 in rund 0,25 s
+  - in neue Timecodes (dreimal je 541/541) und in vorhandene Tracks
+  - Live-Sync nach Marker-Änderung in 0,4 s: neuer Marker → Cue 1.1, umbenannter und verschobener Marker behalten
+    ihre Cues
+  - Paketverlust: 3000 Events, zwei Pakete absichtlich verworfen → nachgefordert, vollständig angewendet
+  - Cue-Destinations der Main-Events zeigen auf die richtigen Cues
+- Aus Version 1 übertragen: Temp-Release und Top schalten beim Abspielen exakt mit echten Cues
+  (Abweichung zur Live-Aufnahme ≤ 60 ms).
+
+## Sicherheit und Betrieb
+
+**Gemeinsamer Schlüssel (ab Plugin 3.3.0)**
+
+1. Lege einen Schlüssel mit mindestens 8 Zeichen fest.
+2. Trage ihn in MA ein: `Plugin "ReaperSync"`, Feld **Schlüssel**, dann *Übernehmen* bzw. *Server starten*.
+3. Trage denselben Schlüssel in Reaper ein: Verbindungsanzeige oben rechts anklicken, Feld **Schlüssel**.
+
+- Jedes Paket trägt dann eine Prüfsumme (HMAC-SHA256). Ohne den Schlüssel lässt sich kein gültiges Paket bauen; MA
+  verwirft Syncs, Listen-Anfragen und alles andere ohne gültige Prüfsumme still. Reaper führt Antworten und
+  Transport-Befehle nur mit gültiger Prüfsumme aus.
+- Jedes Paket enthält die Sitzung des Absenders, die Sitzung des Empfängers und einen Zähler. Ein aufgezeichnetes
+  Paket wirkt deshalb kein zweites Mal, und nach einem Neustart von Plugin oder Script sind alte Pakete wertlos.
+- Passt der Schlüssel nicht, zeigt Reaper „Schlüssel passt nicht zu MA“, „MA verlangt einen Schlüssel“ oder
+  „MA hat keinen Schlüssel“.
+- Der Schlüssel verschlüsselt nichts: Namen und Zeiten sind im Netz weiter lesbar. Er steht in MA als Show-Variable
+  `ReaperSync_Key` in der Show und in Reaper in den globalen Einstellungen.
+- Ohne Schlüssel (leeres Feld auf beiden Seiten) arbeitet alles wie bisher ohne Prüfsumme.
+
+- Das Plugin nimmt nur Sync-Daten an, die es prüfen kann: ganze Nummern 1–99999, bekannte Trigger, gültige Zeiten,
+  begrenzte Mengen. Alles andere wird abgelehnt, bevor sich in der Show etwas ändert. Namen werden für MA-Befehle
+  bereinigt.
+- Ohne **Nur von Reaper-IP** nimmt das Plugin Pakete von jedem Rechner im Netz an. Im Show-Netz die IP des
+  Reaper-Rechners eintragen.
+- **Live während der Show ausschalten.** Ein Sync schreibt die Events des laufenden Timecodes neu; läuft er gerade,
+  kann ein Event im Moment des Schreibens fehlen oder doppelt kommen.
+- Reaper führt Transport-Befehle nur von der eingetragenen MA-IP und dem MA-Port aus.
+- Das Plugin führt höchstens 5 Syncs am Stück aus, danach einen pro Sekunde. Reaper sendet einen abgewiesenen Sync
+  nach 2,5 s erneut. Der normale Betrieb (auch Live) erreicht diese Grenze nicht.
+- Kein Paket ist größer als 8000 Bytes. Gemessene Grenzen: LuaSocket liest ohne Größenangabe nur 8192 Bytes (beide
+  Seiten lesen deshalb mit 64 KB), macOS sendet höchstens 9216 Bytes je Paket. Sync-Dokumente und große Antworten
+  (Ergebnis mit vielen Markern) gehen deshalb in Teilen; getestet mit 230 Markern (17,8 KB) gegen onPC.
+- Reaper lädt die Sequenz- und Timecode-Listen nur neu, wenn MA Namen oder Besitzer geändert hat, sonst höchstens alle
+  30 s.
+
+## Protokoll (v4)
+
+Jede Nachricht ist ein JSON-Objekt in einem UDP-Paket.
+
+| Richtung | Nachricht |
+|---|---|
+| Mit Schlüssel | jedes Paket als `RS1 <HMAC-SHA256 hex> <JSON>`, im JSON zusätzlich `s` (Sitzung Absender), `c` (Zähler), `p` (Sitzung Empfänger) |
+| MA → Reaper | `{"t":"auth","reason":"key_required"\|"bad_key"}` ohne Signatur, nur als Antwort auf ein hello mit falschem oder fehlendem Schlüssel |
+| Reaper → MA | `{"t":"hello","v":4}` alle 2 s |
+| MA → Reaper | `{"t":"hello","v":4,"show":…,"ma":…,"plugin":…}` |
+| Reaper → MA | `{"t":"list","what":"seq"|"tc","from":n}` |
+| MA → Reaper | `{"t":"list","what":…,"items":[[nr,name],…],"next":n,"total":n}` |
+| Reaper → MA | `{"t":"sync","id":…,"i":k,"n":n,"d":"<Teil k des Dokuments>"}` |
+| MA → Reaper | `{"t":"missing","id":…,"parts":[…]}` oder `{"t":"result","id":…,"ok":…,"msg":…,"cues":{id:nr},"warnings":[…],"lists_changed":true}` |
+| MA → Reaper | `{"t":"result_part","id":…,"i":k,"n":n,"d":"<Teil k der Antwort>"}` (Antwort über 8000 Bytes) |
+| MA → Reaper | `{"t":"transport","cmd":"playpause"|"forward"|"back"}` (aus den Reaper-Macros; Reaper nimmt nur Pakete vom MA-Port an) |
+
+Sync-Dokument:
+
+```json
+{ "v": 4,
+  "project": { "id": "{GUID}", "name": "Opening" }, "tag": "Opening",
+  "tc":   { "no": 2, "name": "Opening", "offset": 10800, "duration": 262 },
+  "main": { "seq": 39, "name": "Main - Opening", "trigger": "Go+",
+            "markers": [ { "id": "{GUID}", "name": "TC Start", "t": 0.0 } ] },
+  "bumps": [ { "seq": 25, "ev": [ [67.937, "Top", 1] ] },
+             { "seq": 49, "ev": [ [203.342, "Temp", 1], [203.787, "Temp", 0] ] },
+             { "seq": 60, "cue": 3, "ev": [ [10.0, "Goto", 1] ] } ] }
+```
+
+## Dateien
+
+```
+reaper/MA3_TimecodeSync.lua   Oberfläche, Projekt lesen, Live-Sync
+reaper/ma3ts/auth.lua         SHA-256, HMAC, Signatur und Wiederholungsschutz (Kopie im Plugin)
+reaper/ma3ts/core.lua         Logik: Marker, Bumps, Dokument (ohne Reaper-API)
+reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung)
+reaper/ma3ts/json.lua         rxi/json.lua (MIT), identisch mit der MA-Version
+grandma3/ReaperSync.xml|.lua  grandMA3-Plugin (UDP-Server, Cues, Tracks)
+installer/                    Mac-Installer: build_pkg.sh, Texte, postinstall, LuaSocket (vendor/luasocket)
+tests/test_v2.lua             Tests
+v1/                           Vorgängerversion (OSC, Velocity-Zonen)
+```
