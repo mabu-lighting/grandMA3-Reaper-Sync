@@ -1,0 +1,309 @@
+-- ma3ts/protocol.lua
+-- Das Protokoll zwischen dem Reaper-Script und dem grandMA3-Plugin "ReaperSync" (reines Lua 5.3+).
+-- Eine Quelle für beide Seiten: Das Plugin enthält diese Datei unverändert (tools/embed_shared.lua),
+-- tests/protocol_test.lua prüft die Kopie.
+--
+-- Nachrichten sind JSON-Tabellen mit Feld t. Eine Nachricht über MAX_DGRAM Bytes geht in Teilen
+-- {t="part", id, i, n, d}; der Empfänger setzt sie mit assembler() wieder zusammen.
+--
+-- Mit Schlüssel ist jedes Paket "RS1 <HMAC-SHA256 als Hex> <JSON>", im JSON zusätzlich
+-- s = Sitzung des Absenders, c = Zähler des Absenders, p = Sitzung des Empfängers:
+--   * Ohne den Schlüssel lässt sich kein gültiges Paket bauen.
+--   * Jeder Zähler gilt nur einmal (Fenster von WINDOW Paketen, auch bei vertauschter Reihenfolge).
+--   * p bindet ein Paket an die aktuelle Sitzung des Empfängers: Nach einem Neustart sind alte Pakete wertlos.
+-- Ohne Schlüssel (key = "") ist jedes Paket reines JSON.
+
+local M = {}
+
+M.VERSION = 5
+
+-- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen)
+M.MAX_DGRAM = 8000
+
+-- Trigger, die grandMA3 im Timecode als Token kennt.
+-- release: Note-Ende erzeugt ein Release (Taste loslassen). cue: braucht eine Ziel-Cue-Nummer.
+M.TRIGGERS = {
+  { name = "Top" }, { name = "Go+" }, { name = "Goto", cue = true },
+  { name = "Temp", release = true }, { name = "Flash", release = true }, { name = "Swop", release = true },
+  { name = "On" }, { name = "Off" }, { name = "Toggle" },
+}
+M.TRIGGER = {}
+for _, t in ipairs(M.TRIGGERS) do M.TRIGGER[t.name] = t end
+M.MAIN_TRIGGERS = { "Go+", "Goto" } -- [1] ist der Standard
+M.MAIN_TRIGGER = {}
+for _, t in ipairs(M.MAIN_TRIGGERS) do M.MAIN_TRIGGER[t] = true end
+
+-- TC-Slot des Timecodes in MA
+M.SLOTS = { "internal", "selected" }
+for i = 1, 16 do M.SLOTS[#M.SLOTS + 1] = tostring(i) end
+M.SLOT = {}
+for _, s in ipairs(M.SLOTS) do M.SLOT[s] = true end
+
+-- Transport-Befehle aus den MA-Macros an Reaper
+M.TRANSPORT = { "playpause", "forward", "back" }
+
+-- Größte Pool-Nummer, die das Plugin annimmt
+M.MAX_POOL = 99999
+
+-- Gemeinsamer Schlüssel: leer = ohne Schlüssel. nil oder Fehlermeldung.
+M.KEY_MIN, M.KEY_MAX = 8, 64
+function M.key_problem(key)
+  if key == "" then return nil end
+  if #key < M.KEY_MIN then return string.format("Schlüssel: mindestens %d Zeichen (leer = ohne Schlüssel)", M.KEY_MIN) end
+  if #key > M.KEY_MAX then return string.format("Schlüssel: höchstens %d Zeichen", M.KEY_MAX) end
+  return nil
+end
+
+-- Antwort von MA auf ein hello, das am Schlüssel scheitert: {t="auth", reason=AUTH_REASON[Grund aus unpack]}
+M.AUTH_REASON = { unsigned = "key_required", bad_mac = "bad_key" }
+
+M.PREFIX = "RS1 "
+M.WINDOW = 512
+
+local MASK = 0xffffffff
+local K = {
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+-- SHA-256 als 32 Bytes
+function M.sha256(msg)
+  local len = #msg
+  msg = msg .. "\128" .. string.rep("\0", (55 - len) % 64) .. string.pack(">I8", len * 8)
+  local h0, h1, h2, h3 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+  local h4, h5, h6, h7 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+  local w = {}
+  for pos = 1, #msg, 64 do
+    for i = 1, 16 do w[i] = string.unpack(">I4", msg, pos + (i - 1) * 4) end
+    for i = 17, 64 do
+      local x, y = w[i - 15], w[i - 2]
+      local s0 = (((x >> 7) | (x << 25)) ~ ((x >> 18) | (x << 14)) ~ (x >> 3)) & MASK
+      local s1 = (((y >> 17) | (y << 15)) ~ ((y >> 19) | (y << 13)) ~ (y >> 10)) & MASK
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & MASK
+    end
+    local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+    for i = 1, 64 do
+      local S1 = (((e >> 6) | (e << 26)) ~ ((e >> 11) | (e << 21)) ~ ((e >> 25) | (e << 7))) & MASK
+      local ch = (e & f) ~ (~e & g)
+      local t1 = (h + S1 + ch + K[i] + w[i]) & MASK
+      local S0 = (((a >> 2) | (a << 30)) ~ ((a >> 13) | (a << 19)) ~ ((a >> 22) | (a << 10))) & MASK
+      local maj = (a & b) ~ (a & c) ~ (b & c)
+      local t2 = (S0 + maj) & MASK
+      h, g, f, e, d, c, b, a = g, f, e, (d + t1) & MASK, c, b, a, (t1 + t2) & MASK
+    end
+    h0, h1, h2, h3 = (h0 + a) & MASK, (h1 + b) & MASK, (h2 + c) & MASK, (h3 + d) & MASK
+    h4, h5, h6, h7 = (h4 + e) & MASK, (h5 + f) & MASK, (h6 + g) & MASK, (h7 + h) & MASK
+  end
+  return string.pack(">I4I4I4I4I4I4I4I4", h0, h1, h2, h3, h4, h5, h6, h7)
+end
+
+local function hex(s) return (s:gsub(".", function(ch) return string.format("%02x", ch:byte()) end)) end
+function M.sha256_hex(msg) return hex(M.sha256(msg)) end
+
+local function xor_pad(key, byte)
+  local t = {}
+  for i = 1, 64 do t[i] = string.char(((key:byte(i) or 0) ~ byte) & 0xff) end
+  return table.concat(t)
+end
+
+-- HMAC-SHA256 als Hex (RFC 2104)
+function M.hmac_hex(key, msg)
+  if #key > 64 then key = M.sha256(key) end
+  return hex(M.sha256(xor_pad(key, 0x5c) .. M.sha256(xor_pad(key, 0x36) .. msg)))
+end
+
+-- Vergleich ohne frühen Abbruch
+local function same(a, b)
+  if #a ~= #b then return false end
+  local d = 0
+  for i = 1, #a do d = d | (a:byte(i) ~ b:byte(i)) end
+  return d == 0
+end
+
+-- Zustand einer Seite: eigener Schlüssel, eigene Sitzung, eigener Zähler, Zählerfenster je Gegenstelle
+function M.session(key, seed)
+  local src = table.concat({ tostring(seed), tostring(os.time()), tostring(os.clock()), tostring({}), tostring(math.random()) }, "|")
+  return { key = key or "", sid = M.sha256_hex(src):sub(1, 16), ctr = 0, peers = {}, npeers = 0, nsplit = 0 }
+end
+
+-- Nachricht (Tabelle) → Paket. peer = Sitzung des Empfängers. dry = nur messen (Zähler bleibt).
+function M.pack(st, json, msg, peer, dry)
+  if st.key == "" then return json.encode(msg) end
+  local c = st.ctr + 1
+  if not dry then st.ctr = c end
+  msg.s, msg.c, msg.p = st.sid, c, peer or ""
+  local body = json.encode(msg)
+  msg.s, msg.c, msg.p = nil, nil, nil
+  return M.PREFIX .. M.hmac_hex(st.key, body) .. " " .. body
+end
+
+-- Paket → Nachricht oder nil, Grund, Hinweis
+--   Gründe: "json" (unlesbar), "unsigned" (ohne Schlüssel gesendet), "bad_mac" (falscher Schlüssel oder verändert),
+--           "stale" (für eine frühere Sitzung dieses Empfängers; hello ausgenommen, es baut die Sitzung auf),
+--           "replay" (Zähler schon benutzt oder zu alt), "auth" (Hinweis der Gegenstelle zum Schlüssel)
+--   Hinweis: die unsignierte Nachricht (nur zur Anzeige, nie zum Ausführen)
+function M.unpack(st, json, data)
+  local signed = data:sub(1, #M.PREFIX) == M.PREFIX
+  local mac, body
+  if signed then
+    mac = data:sub(#M.PREFIX + 1, #M.PREFIX + 64)
+    body = data:sub(#M.PREFIX + 66)
+  end
+  if st.key == "" then
+    -- ohne eigenen Schlüssel: alles annehmen wie bisher (Signatur lässt sich nicht prüfen)
+    local ok, m = pcall(json.decode, signed and body or data)
+    if ok and type(m) == "table" then return m end
+    return nil, "json"
+  end
+  if not signed then
+    local ok, m = pcall(json.decode, data)
+    m = (ok and type(m) == "table") and m or nil
+    if m and m.t == "auth" then return nil, "auth", m end
+    return nil, "unsigned", m
+  end
+  if not same(mac, M.hmac_hex(st.key, body)) then
+    local ok, m = pcall(json.decode, body)
+    return nil, "bad_mac", (ok and type(m) == "table") and m or nil
+  end
+  local ok, m = pcall(json.decode, body)
+  if not ok or type(m) ~= "table" then return nil, "json" end
+  local s, c = m.s, tonumber(m.c)
+  if type(s) ~= "string" or not c or c ~= math.floor(c) or c < 1 then return nil, "json" end
+  if m.t ~= "hello" and m.p ~= st.sid then return nil, "stale" end
+  local pr = st.peers[s]
+  if not pr then
+    if st.npeers >= 32 then st.peers, st.npeers = {}, 0 end
+    pr = { max = 0, seen = {} }
+    st.peers[s], st.npeers = pr, st.npeers + 1
+  end
+  if c <= pr.max - M.WINDOW or pr.seen[c] then return nil, "replay" end
+  pr.seen[c] = true
+  if c > pr.max then
+    pr.max = c
+    if c % 128 == 0 then for k in pairs(pr.seen) do if k <= c - M.WINDOW then pr.seen[k] = nil end end end
+  end
+  return m
+end
+
+
+-- Nachricht → Liste zu sendender Nachrichten: die Nachricht selbst oder ihre Teile.
+-- Gemessen wird das fertige Paket (JSON verdoppelt Anführungszeichen und Backslashes, dazu die Signatur).
+-- Die Teile tragen msg.id (die Gegenstelle fordert fehlende Teile unter dieser id nach), sonst eine neue id.
+function M.split(st, json, msg, peer)
+  if #M.pack(st, json, msg, peer, true) <= M.MAX_DGRAM then return { msg } end
+  st.nsplit = st.nsplit + 1
+  local text, id = json.encode(msg), msg.id and tostring(msg.id) or (st.sid .. "." .. st.nsplit)
+  local size = M.MAX_DGRAM - 1000
+  while true do
+    local parts, fits = {}, true
+    for i = 1, #text, size do parts[#parts + 1] = { t = "part", id = id, i = #parts + 1, d = text:sub(i, i + size - 1) } end
+    for _, p in ipairs(parts) do
+      p.n = #parts
+      if #M.pack(st, json, p, peer, true) > M.MAX_DGRAM then fits = false end
+    end
+    if fits or size <= 256 then return parts end
+    size = math.floor(size * 0.75)
+  end
+end
+
+-- Setzt Teile wieder zusammen. Grenzen gegen kaputte oder fremde Pakete.
+local Assembler = {}
+Assembler.__index = Assembler
+M.MAX_PARTS, M.MAX_OPEN, M.PART_TIMEOUT = 500, 8, 20
+
+function M.assembler() return setmetatable({ open = {} }, Assembler) end
+
+local function expire(self, now)
+  for id, a in pairs(self.open) do if now - a.first > M.PART_TIMEOUT then self.open[id] = nil end end
+end
+
+-- Gibt die ganze Nachricht zurück, sobald alle Teile da sind. from = beliebige Absenderangabe (für missing).
+function Assembler:add(json, part, now, from)
+  local id, n, i = tostring(part.id), part.n, part.i
+  if type(n) ~= "number" or n ~= math.floor(n) or n < 1 or n > M.MAX_PARTS
+      or type(i) ~= "number" or i ~= math.floor(i) or i < 1 or i > n or type(part.d) ~= "string" then
+    return nil
+  end
+  expire(self, now)
+  local a = self.open[id]
+  if not a then
+    local count = 0
+    for _ in pairs(self.open) do count = count + 1 end
+    if count >= M.MAX_OPEN then return nil end
+    a = { n = n, parts = {}, got = 0, first = now }
+    self.open[id] = a
+  end
+  if a.n ~= n then return nil end
+  if not a.parts[i] then a.parts[i], a.got = part.d, a.got + 1 end
+  a.last, a.from = now, from
+  if a.got < n then return nil end
+  self.open[id] = nil
+  local ok, msg = pcall(json.decode, table.concat(a.parts, "", 1, n))
+  if ok and type(msg) == "table" then return msg end
+  return nil
+end
+
+-- Unvollständige Nachrichten, bei denen seit after Sekunden kein Teil kam: fn(id, fehlende Teile, from)
+function Assembler:stale(now, after, fn)
+  expire(self, now)
+  for id, a in pairs(self.open) do
+    if now - a.last > after then
+      local miss = {}
+      for i = 1, a.n do if not a.parts[i] then miss[#miss + 1] = i end end
+      a.last = now
+      fn(id, miss, a.from)
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Sync-Dokument (Aufbau: ma3ts/core.lua make_doc). Das Plugin prüft es vor jeder Änderung,
+-- Reaper vor dem Senden. nil oder Fehlermeldung.
+---------------------------------------------------------------------------
+
+local function pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
+local function time_ok(t) return type(t) == "number" and t == t and t >= 0 and t <= 1e6 end
+local function list_ok(v, max) return v == nil or (type(v) == "table" and #v <= max) end
+
+function M.check_doc(doc)
+  if type(doc) ~= "table" then return "Kein Sync-Dokument" end
+  if doc.v ~= M.VERSION then return string.format("Protokoll %s passt nicht (erwartet %d)", tostring(doc.v), M.VERSION) end
+  local p = doc.project
+  if type(p) ~= "table" or type(p.id) ~= "string" or p.id == "" then return "Sync ohne Projekt-ID abgelehnt" end
+  local tcd = doc.tc
+  if type(tcd) ~= "table" or not tcd.no then return "Kein Ziel-Timecode gewählt" end
+  if not pool_no(tcd.no) then return "Ungültige Timecode-Nummer " .. tostring(tcd.no) end
+  for _, k in ipairs({ "offset", "duration", "slot_offset" }) do
+    if tcd[k] ~= nil and not time_ok(tcd[k]) then return "Ungültige Zeitangabe " .. k end
+  end
+  if tcd.slot ~= nil and not M.SLOT[tostring(tcd.slot)] then return "Ungültiger TC-Slot " .. tostring(tcd.slot) end
+  local mn = doc.main
+  if mn ~= nil then
+    if type(mn) ~= "table" or not pool_no(mn.seq) then return "Ungültige Main-Sequenz" end
+    if mn.trigger ~= nil and not M.MAIN_TRIGGER[mn.trigger] then return "Ungültiger Main-Trigger " .. tostring(mn.trigger) end
+    if not list_ok(mn.markers, 5000) then return "Zu viele Marker" end
+    for _, m in ipairs(mn.markers or {}) do
+      if type(m.id) ~= "string" or m.id == "" then return "Marker ohne ID" end
+      if not time_ok(m.t) then return "Ungültige Marker-Zeit" end
+    end
+  end
+  if not list_ok(doc.bumps, 1000) then return "Zu viele Bumps" end
+  for _, b in ipairs(doc.bumps or {}) do
+    if not pool_no(b.seq) then return "Ungültige Bump-Sequenz " .. tostring(b.seq) end
+    if b.cue ~= nil and (type(b.cue) ~= "number" or b.cue <= 0 or b.cue > M.MAX_POOL) then return "Ungültige Cue-Nummer" end
+    if not list_ok(b.ev, 20000) then return "Zu viele Events" end
+    for _, e in ipairs(b.ev or {}) do
+      if type(e) ~= "table" or not time_ok(e[1]) then return "Ungültige Event-Zeit" end
+      if not M.TRIGGER[e[2]] then return "Unbekannter Trigger " .. tostring(e[2]) end
+    end
+  end
+  return nil
+end
+
+return M

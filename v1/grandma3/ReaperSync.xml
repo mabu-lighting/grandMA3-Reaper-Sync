@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<GMA3 DataVersion="2.0.2.0">
-    <UserPlugin Name="ReaperSync" Author="mabu lighting" Version="1.0.0.0">
-        <ComponentLua Name="ReaperSync" FileName="ReaperSync.lua" />
-    </UserPlugin>
-</GMA3>

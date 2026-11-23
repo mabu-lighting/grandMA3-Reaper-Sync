@@ -46,7 +46,7 @@ Reaper  MA3_TimecodeSync.lua  ──UDP 9300 (JSON)──▶  grandMA3  Plugin "
    - **Eigene IP (optional):** überschreibt die Auswahl, falls ein Interface nicht in der Liste auftaucht
    - **Port:** Standard 9300
    - **Nur von Reaper-IP (optional):** dann nimmt MA nur Pakete von diesem Rechner an
-   - **Schlüssel (optional, mindestens 8 Zeichen):** gemeinsamer Schlüssel mit Reaper, siehe *Sicherheit und Betrieb*
+   - **Schlüssel (optional, 8 bis 64 Zeichen):** gemeinsamer Schlüssel mit Reaper, siehe *Sicherheit und Betrieb*
    - Buttons: *Server starten* / *Nur speichern* bzw. bei laufendem Server *Übernehmen* (bindet sofort neu, ohne
      Neustart) und *Server stoppen*. Fehleingaben werden im Dialog angezeigt; er bleibt dabei offen.
 
@@ -195,14 +195,28 @@ In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem S
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/test_v2.lua` (Kernlogik, Plugin, Follow-Cues, Netzwerk-Dialog, Neu-Binden, Reaper-Macros und
-  Transport, Namen, TC-Slot/Offset, Projekt-Besitz, Tags, Eingabeprüfung, UDP-Grenzen, Schlüssel; 319 Checks) und
-  `lua tests/test_artnet.lua` (Art-Net-Paket, 24/25/30 fps, 29,97 Drop-Frame; 18 Checks)
+- Unit-Tests: `lua tests/run.lua` (436 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+  - `core_test`: Marker, Follow-Marker, Bumps, Sync-Dokument (besteht die Prüfung des Plugins)
+  - `artnet_test`: Art-Net-Paket, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
+  - `protocol_test`: SHA-256/HMAC-Prüfvektoren, Schlüssel, Wiederholungsschutz, Teilen und Zusammensetzen, Plugin-Kopie
+  - `plugin_test`: Plugin gegen nachgebaute MA-API (`tests/ma_mock.lua`): Cues, Tracks, Namen, Tags, TC-Slot, Besitz,
+    Eingabeprüfung, Server, Dialog, Macros, Transport
+  - `net_test`: Reaper-Netzwerkmodul gegen das Plugin, mit und ohne Schlüssel, 300 Marker, Listen, falsche Version,
+    Sendefehler
+  - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs: Tab-Wechsel, Live, Kopie, Altprojekt, Konflikt
+- Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
+  veraltete Dateien)
+- Oberfläche: `bash tests/ui_smoke.sh` zeichnet alle Tabs in einer eigenen REAPER-Instanz (braucht REAPER und ReaImGui;
+  die eigene REAPER-Einrichtung bleibt unberührt)
 - Reaper (isolierte Instanz, AMG-Projekt): Art-Net im Stopp bei Cursor-Sprüngen je ein Paket, beim Abspielen ein Paket
   pro Frame (47 Frames in 1,92 s, EBU 25); Song-Wechsel zwischen zwei Projekt-Tabs ohne Vermischung
 - Reaper-Fernsteuerung mit nachgebautem MA-Server: Play/Pause startet, „vor“/„zurück“ springen, Play/Pause pausiert
 - Reaper (isolierte Instanz, zwei Tabs): Live je Tab verschieden, Tab-Wechsel sendet nichts, Projekt im vorhandenen Tab
   öffnen übernimmt nichts und ändert nichts, Kopie und Altprojekt sind gesperrt
+- onPC 2.5.1.1 (Test-Show) mit Plugin 4.0.0 und dem echten Script (eigene REAPER-Instanz): Listen vollständig, neue
+  Sequenzen benannt und getaggt, Live nach Marker-Änderung in 0,03 s, Name mit Punkt („Hit 1.5“) bleibt stabil, Goto ohne
+  Cue-Eintrag sendet Cue 1, ungültiges Ziel wird nicht gesendet; mit Schlüssel verbunden, fremde Ziele abgelehnt.
+  Gemessen: MA macht doppelte Namen mit „#2“ eindeutig (nie „ 2“); `Macros:Create` legt kein Macro an, daher „Store Macro“.
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt
@@ -226,7 +240,7 @@ In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem S
 
 **Gemeinsamer Schlüssel (ab Plugin 3.3.0)**
 
-1. Lege einen Schlüssel mit mindestens 8 Zeichen fest.
+1. Lege einen Schlüssel mit 8 bis 64 Zeichen fest.
 2. Trage ihn in MA ein: `Plugin "ReaperSync"`, Feld **Schlüssel**, dann *Übernehmen* bzw. *Server starten*.
 3. Trage denselben Schlüssel in Reaper ein: Verbindungsanzeige oben rechts anklicken, Feld **Schlüssel**.
 
@@ -243,7 +257,7 @@ In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem S
 
 - Das Plugin nimmt nur Sync-Daten an, die es prüfen kann: ganze Nummern 1–99999, bekannte Trigger, gültige Zeiten,
   begrenzte Mengen. Alles andere wird abgelehnt, bevor sich in der Show etwas ändert. Namen werden für MA-Befehle
-  bereinigt.
+  bereinigt. Reaper prüft mit derselben Regel (`protocol.check_doc`) schon vor dem Senden.
 - Ohne **Nur von Reaper-IP** nimmt das Plugin Pakete von jedem Rechner im Netz an. Im Show-Netz die IP des
   Reaper-Rechners eintragen.
 - **Live während der Show ausschalten.** Ein Sync schreibt die Events des laufenden Timecodes neu; läuft er gerade,
@@ -257,27 +271,32 @@ In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem S
 - Reaper lädt die Sequenz- und Timecode-Listen nur neu, wenn MA Namen oder Besitzer geändert hat, sonst höchstens alle
   30 s.
 
-## Protokoll (v4)
+## Protokoll (v5)
 
-Jede Nachricht ist ein JSON-Objekt in einem UDP-Paket.
+Eine Quelle für beide Seiten: `reaper/ma3ts/protocol.lua`. Das Plugin enthält diese Datei unverändert;
+`lua tools/embed_shared.lua` schreibt sie nach jeder Änderung ins Plugin (`installer/build_pkg.sh` macht das auch),
+`protocol_test` prüft die Kopie.
+
+Jede Nachricht ist ein JSON-Objekt in einem UDP-Paket. Ist ein Paket größer als 8000 Bytes, geht die Nachricht in Teilen
+`{"t":"part","id":…,"i":k,"n":n,"d":"<Teil k>"}`; der Empfänger setzt sie zusammen und fordert fehlende Teile an.
+Unvollständige Nachrichten verwirft er nach 20 s.
 
 | Richtung | Nachricht |
 |---|---|
 | Mit Schlüssel | jedes Paket als `RS1 <HMAC-SHA256 hex> <JSON>`, im JSON zusätzlich `s` (Sitzung Absender), `c` (Zähler), `p` (Sitzung Empfänger) |
 | MA → Reaper | `{"t":"auth","reason":"key_required"\|"bad_key"}` ohne Signatur, nur als Antwort auf ein hello mit falschem oder fehlendem Schlüssel |
-| Reaper → MA | `{"t":"hello","v":4}` alle 2 s |
-| MA → Reaper | `{"t":"hello","v":4,"show":…,"ma":…,"plugin":…}` |
+| Reaper → MA | `{"t":"hello","v":5}` alle 2 s |
+| MA → Reaper | `{"t":"hello","v":5,"show":…,"ma":…,"plugin":…}`; passt `v` nicht, zeigt Reaper „MA-Plugin … passt nicht“ |
 | Reaper → MA | `{"t":"list","what":"seq"|"tc","from":n}` |
-| MA → Reaper | `{"t":"list","what":…,"items":[[nr,name],…],"next":n,"total":n}` |
-| Reaper → MA | `{"t":"sync","id":…,"i":k,"n":n,"d":"<Teil k des Dokuments>"}` |
+| MA → Reaper | `{"t":"list","what":…,"items":[[nr,name,projekt-id,projekt],…],"next":n}` (`next` fehlt auf der letzten Seite) |
+| Reaper → MA | `{"t":"sync","id":…,"doc":{…}}` (Sync-Dokument unten) |
 | MA → Reaper | `{"t":"missing","id":…,"parts":[…]}` oder `{"t":"result","id":…,"ok":…,"msg":…,"cues":{id:nr},"warnings":[…],"lists_changed":true}` |
-| MA → Reaper | `{"t":"result_part","id":…,"i":k,"n":n,"d":"<Teil k der Antwort>"}` (Antwort über 8000 Bytes) |
 | MA → Reaper | `{"t":"transport","cmd":"playpause"|"forward"|"back"}` (aus den Reaper-Macros; Reaper nimmt nur Pakete vom MA-Port an) |
 
 Sync-Dokument:
 
 ```json
-{ "v": 4,
+{ "v": 5,
   "project": { "id": "{GUID}", "name": "Opening" }, "tag": "Opening",
   "tc":   { "no": 2, "name": "Opening", "offset": 10800, "duration": 262 },
   "main": { "seq": 39, "name": "Main - Opening", "trigger": "Go+",
@@ -290,13 +309,18 @@ Sync-Dokument:
 ## Dateien
 
 ```
-reaper/MA3_TimecodeSync.lua   Oberfläche, Projekt lesen, Live-Sync
-reaper/ma3ts/auth.lua         SHA-256, HMAC, Signatur und Wiederholungsschutz (Kopie im Plugin)
-reaper/ma3ts/core.lua         Logik: Marker, Bumps, Dokument (ohne Reaper-API)
+reaper/MA3_TimecodeSync.lua   Oberfläche und Schleife
+reaper/ma3ts/songs.lua        Song im aktiven Tab: Einstellungen, Analyse, Sync, Live, Tab-Wechsel
+reaper/ma3ts/settings.lua     Einstellungen je Song (im Projekt) und global; Kopie und Altprojekt erkennen
+reaper/ma3ts/project.lua      Reaper-Projekt lesen (Marker, Noten, TC-Start) → Sync-Dokument
+reaper/ma3ts/core.lua         Song → Sync-Dokument (ohne Reaper-API)
+reaper/ma3ts/protocol.lua     Protokoll beider Seiten: Version, Vokabular, Schlüssel, Teilen (Kopie im Plugin)
 reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung)
+reaper/ma3ts/artnet.lua       Art-Net-Timecode: Paket und Sender
 reaper/ma3ts/json.lua         rxi/json.lua (MIT), identisch mit der MA-Version
 grandma3/ReaperSync.xml|.lua  grandMA3-Plugin (UDP-Server, Cues, Tracks)
-installer/                    Mac-Installer: build_pkg.sh, Texte, postinstall, LuaSocket (vendor/luasocket)
-tests/test_v2.lua             Tests
-v1/                           Vorgängerversion (OSC, Velocity-Zonen)
+tools/embed_shared.lua        protocol.lua ins Plugin schreiben
+installer/                    Mac-Installer: build_pkg.sh (auch --payload für Tests), Texte, postinstall, LuaSocket
+tests/                        run.lua, je Bereich eine Testdatei, ma_mock.lua (nachgebaute MA-API),
+                              postinstall_test.sh, ui_smoke.sh/.lua (Oberfläche in eigener REAPER-Instanz)
 ```

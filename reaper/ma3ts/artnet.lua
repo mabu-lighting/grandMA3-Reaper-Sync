@@ -54,9 +54,58 @@ function M.format(h, m, s, f, drop)
   return string.format("%02d:%02d:%02d%s%02d", h, m, s, drop and ";" or ":", f)
 end
 
+-- Sekunden → "hh:mm:ss:ff" ("hh:mm:ss;ff" bei Drop-Frame)
+function M.text(sec, rate)
+  local h, m, s, f = M.to_tc(sec, rate)
+  return M.format(h, m, s, f, rate.drop)
+end
+
 -- ArtTimeCode-Paket (19 Bytes)
 function M.packet(h, m, s, f, rate)
   return "Art-Net\0" .. string.char(0x00, 0x97, 0, 14, 0, 0, f, s, m, h, rate.type)
+end
+
+-- Bildrate: feste Wahl ("24", "25", "29.97", "30") oder aus der Bildrate des Projekts ("auto")
+function M.rate(choice, fps)
+  return M.RATE[choice or ""] or M.rate_for(fps)
+end
+
+local function valid_ipv4(ip) return type(ip) == "string" and ip:match("^%d+%.%d+%.%d+%.%d+$") ~= nil end
+
+local Sender = {}
+Sender.__index = Sender
+
+-- socket = LuaSocket oder nil (dann wird nur die Anzeige berechnet)
+function M.sender(socket)
+  local sock
+  if socket then
+    sock = (socket.udp4 or socket.udp)()
+    sock:settimeout(0)
+    sock:setoption("broadcast", true)
+    sock:setsockname("0.0.0.0", 0)
+  end
+  return setmetatable({ sock = sock, text = "--:--:--:--", err = nil, last_key = nil, last_send = 0 }, Sender)
+end
+
+function Sender:close()
+  if self.sock then self.sock:close(); self.sock = nil end
+end
+
+-- Jeden Frame aufrufen. Gesendet wird, sobald sich etwas ändert (Frame, Ziel, Bildrate, Einstellung):
+-- beim Abspielen zusätzlich jede Sekunde ein Lebenszeichen, im Stopp nur mit scrub. o = { enabled, ip, scrub }
+function Sender:tick(now, sec, playing, rate, o)
+  local h, m, s, f = M.to_tc(sec, rate)
+  self.text = M.format(h, m, s, f, rate.drop)
+  if not (o.enabled and self.sock) or sec < 0 then self.last_key = nil; return end
+  local key = table.concat({ self.text, tostring(o.ip), rate.id, tostring(o.scrub) }, "|")
+  local fresh = key ~= self.last_key
+  self.last_key = key
+  local send
+  if playing then send = fresh or now - self.last_send > 1.0 else send = o.scrub and fresh end
+  if not send then return end
+  if not valid_ipv4(o.ip) then self.err = "Keine gültige Ziel-IP"; return end
+  local ok, e = self.sock:sendto(M.packet(h, m, s, f, rate), o.ip, M.PORT)
+  if ok then self.err, self.last_send = nil, now else self.err = tostring(e) end
 end
 
 return M

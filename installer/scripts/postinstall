@@ -15,6 +15,9 @@ find "$DEST" "$STAGE" -name '._*' -type f -delete 2>/dev/null
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
 xattr -dr com.apple.quarantine "$STAGE" 2>/dev/null
 
+# Dateien früherer Versionen, die es nicht mehr gibt (ma3ts/auth.lua steckt seit 4.0 in protocol.lua)
+rm -f "$DEST/ma3ts/auth.lua"
+
 # 2. grandMA3 onPC auf diesem Mac: Plugin in die onPC-Bibliothek kopieren
 PLUG="$HOME_DIR/MALightingTechnology/gma3_library/datapools/plugins"
 if [ -d "$PLUG" ]; then
@@ -28,7 +31,7 @@ KB="$RES/reaper-kb.ini"
 LINE='SCR 4 0 RS__MA3TimecodeSync "Custom: MA3_TimecodeSync.lua" "grandMA3 TimecodeTools/MA3_TimecodeSync.lua"'
 if [ -f "$KB" ] && grep -q 'grandMA3 TimecodeTools/MA3_TimecodeSync.lua' "$KB"; then
   log "REAPER-Aktion gibt es schon"
-elif [ -z "${MA3TS_TEST_IGNORE_REAPER:-}" ] && pgrep -xq REAPER; then
+elif pgrep -xq REAPER; then
   log "REAPER läuft: Aktion nicht angelegt (REAPER beenden und Installer erneut starten oder Skript von Hand laden)"
   echo "REAPER läuft" > "$STAGE/action-not-registered"
 else
