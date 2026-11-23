@@ -174,6 +174,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Timecode-Einstellungen bleiben unverändert.
 - Sequenzen ohne passenden Track bekommen einen neuen Track in der TrackGroup „Reaper“.
 - Gibt es den Timecode noch nicht, wird er mit Offset (TC-Start aus dem LTC-Item in Reaper) und Dauer angelegt.
+  Alle anderen Einstellungen kommen aus den eigenen MA-Vorgaben (*Preferences and Timing* → *Timecodes*: Auto Stop,
+  Switch Off, Loop, Anzeige …). Das Plugin setzt nur Name, Offset, Dauer und, wenn eingestellt, den TC-Slot.
 - Weicht der *Offset TC Slot* eines vorhandenen Timecodes von Reaper ab, werden die Zeiten passend verschoben
   (mit Hinweis).
 - Fällt eine Sequenz aus der Zuordnung, wird ihr Track beim nächsten Sync geleert, aber nur, wenn der Track die
@@ -217,7 +219,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (508 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (514 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
     Prüfung des Plugins)
   - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
@@ -265,6 +267,10 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   meldete „Cue-Destination nur für 0 von 2 Events gesetzt“, MA meldete dazu „Cannot get ownership for …“. Plugin 4.0.1
   versucht das Cue-Ziel nach kurzen Pausen erneut: Cue-Ziele gesetzt, keine Warnung mehr. Bleibt ein Ziel abgelehnt, nennt
   die Warnung den Grund von MA; `ListOwnership` an der Konsole zeigt, wer das Objekt besitzt.
+- grandMA3-Konsole (Show des Anwenders): Neue Timecodes aus Plugin 4.3.2 hatten Auto Stop an und Switch Off
+  „Playbacks Off“, nicht die Vorgaben des Anwenders. Ursache: Das Plugin importierte ein XML über den neuen Timecode,
+  und MA setzte dabei alle nicht genannten Einstellungen auf seine Grundwerte. Ab 4.3.3 legt nur `Store Timecode` den
+  Timecode an, Dauer und Offset setzt das Plugin einzeln.
 - Aus Version 1 übertragen: Temp-Release und Top schalten beim Abspielen exakt mit echten Cues
   (Abweichung zur Live-Aufnahme ≤ 60 ms).
 

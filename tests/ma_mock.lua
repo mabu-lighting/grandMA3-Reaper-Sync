@@ -62,7 +62,10 @@ local function obj(class, name, parent)
           for k, v in attrs:gmatch('(%w+)="([^"]*)"') do at[k] = v end
           depth = depth + 1
           local target
-          if depth == 1 then target = self
+          if depth == 1 then
+            target = self
+            -- wie MA (Konsole, Plugin 4.3.2): Import ersetzt den Timecode, fehlende Attribute bekommen MA-Grundwerte
+            if tag == "Timecode" then self.props = { AutoStop = "Yes", SwitchOff = "Playbacks Off" } end
           elseif tag == "RealtimeCmd" then stack[#stack].props.Status = at.Status
           else
             target = obj(tag, at.Name or tag, stack[#stack])
@@ -91,6 +94,7 @@ local function reset()
   MA.dp = obj("DataPool", "Default")
   MA.seqpool = obj("Sequences", "Sequences", MA.dp)
   MA.seqs, MA.cmds, MA.imports, MA.tags, MA.lost_fills, MA.busy_sets, MA.locked_cues, MA.locked_times = {}, {}, 0, {}, 0, 0, false, false
+  MA.store_prefs = { AutoStop = "No", SwitchOff = "Keep Playbacks" }
   -- Timecode-Pool: Index nach Nummer, Children() wie in MA
   MA.tcs = setmetatable({}, { __index = { Children = function(self)
     local t = {} for _, v in pairs(self) do t[#t + 1] = v end return t
@@ -148,7 +152,10 @@ _G.Cmd = function(c)
     q.props.Tags = table.concat(out, ",")
   end
   local n = c:match("^Store Timecode (%d+)")
-  if n then local t = obj("Timecode", "Timecode " .. n); t.no = tonumber(n); MA.tcs[tonumber(n)] = t end
+  if n then -- wie MA: Store übernimmt die Store Preferences des Users (Preferences and Timing → Timecodes)
+    local t = obj("Timecode", "Timecode " .. n); t.no = tonumber(n); MA.tcs[tonumber(n)] = t
+    for k, v in pairs(MA.store_prefs) do t.props[k] = v end
+  end
   local tno, tlabel = c:match('^Label Timecode (%d+) "(.*)"$')
   if tno then MA.tcs[tonumber(tno)].name = ma_strip(tlabel) end
   local tno2, tcue, tprops = c:match('^Set Sequence (%d+) Cue ([%d%.]+) Property (.+)$')

@@ -33,7 +33,13 @@ do
   eq(cues_of(MA.seqs[40]), "1:TC Start:RS:{A} 2:small swall:RS:{B} 3:Beat:RS:{C}", "Main-Cues mit Notiz")
   eq(r.cues["{B}"], "2", "Cue-Nummer zurückgemeldet")
   local tc = MA.tcs[60]
+  eq(tc.props.AutoStop, "No", "Auto Stop aus den Store Preferences des Users")
+  eq(tc.props.SwitchOff, "Keep Playbacks", "Switch Off aus den Store Preferences des Users")
+  eq(tc.props.Duration, "1m40.000", "Duration aus Reaper")
+  eq(tc.props.OffsetTCSlot, "3h00m00.000", "Offset aus Reaper")
+  eq(tc.name, "Test", "Name aus Reaper")
   local g = tc.kids[1]
+  eq(g.name, "Reaper", "TrackGroup Reaper angelegt")
   local named = {}
   for _, t in ipairs(g.kids) do named[t.name] = t end
   check(named["Main"] and #events_of(named["Main"]) == 3, "Main-Track mit 3 Events")

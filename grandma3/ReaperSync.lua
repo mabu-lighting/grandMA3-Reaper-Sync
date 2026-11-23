@@ -15,7 +15,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.3.2"
+local VERSION = "4.3.3"
 
 -- Einstellungen des Servers; in der Show gespeichert (Show-Variablen ReaperSync_*, siehe SETTINGS)
 local CFG = {
@@ -417,17 +417,6 @@ local function xml_doc(body)
   body(function(s) x[#x + 1] = s end)
   x[#x + 1] = '</GMA3>'
   return table.concat(x, "\n") .. "\n"
-end
-
-local function timecode_xml(tc)
-  return xml_doc(function(add)
-    add(string.format('  <Timecode Name="%s" Duration="%s" OffsetTCSlot="%s">',
-      esc(ma_name(tc.name)), ma_time(tc.duration or 0), ma_time(tc.offset or 0)))
-    add(string.format('    <TrackGroup Name="%s" Play="" Rec="No">', esc(GROUP_NAME)))
-    add('      <MarkerTrack Name="Marker"/>')
-    add('    </TrackGroup>')
-    add('  </Timecode>')
-  end)
 end
 
 -- Neuer Track ohne Events: MA sperrt den importierten TimeRange und verwirft einen mitgelieferten
@@ -1140,6 +1129,18 @@ local function new_report()
   return rep
 end
 
+local function set_time(obj, key, label, t, rep)
+  pcall(function() obj:Set(key, ma_time(t)) end)
+  local got = get_prop(obj, key)
+  if math.abs(parse_ma_time(got) - t) > 0.05 then
+    rep.warn(string.format("%s %s ließ sich nicht setzen (MA meldet %s)", label, ma_time(t), tostring(got)))
+  end
+end
+
+-- Ein neuer Timecode entsteht über Store, damit MA die Store Preferences des Users übernimmt (Preferences and
+-- Timing → Timecodes: Auto Stop, Switch Off, Loop, Anzeige …). Darum kein XML-Import über den Timecode: MA ersetzt
+-- dabei das ganze Objekt, und jede nicht genannte Einstellung bekommt den MA-Grundwert (Konsole: Auto Stop an,
+-- Switch Off „Playbacks Off"). Die TrackGroup legt new_track an.
 local function prepare_timecode(tcd, ctx)
   local dp = DataPool()
   local tc = dp.Timecodes[tcd.no]
@@ -1148,10 +1149,10 @@ local function prepare_timecode(tcd, ctx)
     Cmd(string.format("Store Timecode %d /NoConfirm", tcd.no))
     tc = dp.Timecodes[tcd.no]
     if not tc then return nil end
-    if not import_xml(tc, timecode_xml(tcd)) then ctx.rep.warn(string.format("Timecode %d: Grundeinstellungen nicht importiert", tcd.no)) end
     created = true
   end
   claim_object(tc, tcd.name, created, nil, ctx)
+  if created and tcd.duration then set_time(tc, "Duration", "Duration", tcd.duration, ctx.rep) end
 
   if tcd.slot then
     local want = SLOT_VALUE[tostring(tcd.slot)]
@@ -1161,12 +1162,10 @@ local function prepare_timecode(tcd, ctx)
       ctx.rep.warn(string.format("TC-Slot %s ließ sich nicht setzen (MA meldet %s)", tostring(tcd.slot), got))
     end
   end
-  if tcd.slot_offset then
-    pcall(function() tc:Set("OffsetTCSlot", ma_time(tcd.slot_offset)) end)
-    if math.abs(parse_ma_time(get_prop(tc, "OffsetTCSlot")) - tcd.slot_offset) > 0.05 then
-      ctx.rep.warn(string.format("Offset TC Slot %s ließ sich nicht setzen (MA meldet %s)", ma_time(tcd.slot_offset), tostring(get_prop(tc, "OffsetTCSlot"))))
-    end
-  end
+  -- Ein neuer Timecode beginnt beim Projekt-Offset, sonst verschiebt time_shift alle Events
+  local offset = tcd.slot_offset
+  if offset == nil and created then offset = tcd.offset or 0 end
+  if offset then set_time(tc, "OffsetTCSlot", "Offset TC Slot", offset, ctx.rep) end
   return tc, created
 end
 
