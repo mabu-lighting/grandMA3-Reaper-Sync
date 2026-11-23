@@ -18,7 +18,8 @@ function M.defaults()
     project_path = "",    -- Dateipfad beim letzten Speichern (erkennt Kopien)
     tag = "",             -- Tag in MA für alle Sequenzen des Songs
     tc_no = nil,          -- neue Projekte haben bewusst kein Ziel
-    main = { enabled = true, seq = nil, trigger = protocol.MAIN_TRIGGERS[1] },
+    main = { enabled = true, seq = nil, trigger = protocol.MAIN_TRIGGERS[1],
+      fade_unit = "keep", fade = 0 }, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | core.TIME_UNITS
     bumps = {},           -- ["pitch"] = { seq=, trigger=, cue=, enabled=, label= }
     tc_mode = "auto", tc_manual = "00:00:00:00",
     track_filter = "", skip_muted = true, skip_muted_tracks = false, skip_hash_markers = true,
@@ -27,6 +28,7 @@ function M.defaults()
     tc_slot = "keep",     -- keep | protocol.SLOTS
     tc_offset_mode = "keep", -- keep | start (TC-Start aus Reaper) | custom
     tc_offset_custom = "00:00:00:00",
+    keep_follow = {},     -- [Marker-ID] = true: Follow-Cue in MA behalten, obwohl der Marker kein "++" mehr hat
   }
 end
 
@@ -34,7 +36,8 @@ function M.global_defaults()
   return {
     ip = "127.0.0.1", port = 9300,
     key = "", -- gemeinsamer Schlüssel mit dem MA-Plugin
-    artnet = { enabled = false, target = "ma", broadcast = "2.255.255.255", custom = "", scrub = true },
+    artnet = { enabled = false, target = "ma", broadcast = "2.255.255.255", custom = "", scrub = true,
+      stream = 0 }, -- stream: Art-Net-Stream-ID (artnet.stream_id), muss zur Eingangszeile in MA passen
   }
 end
 

@@ -85,6 +85,25 @@ do
   markers[2].follow = nil
   local r3 = P.apply(doc)
   eq(r3.stats.main.orphaned, 1, "Follow-Cue ohne ++ verwaist")
+  eq(r3.unfollowed and r3.unfollowed["{B}"], "2.1", "Follow-Cue ohne ++ an Reaper gemeldet")
+  eq(r3.unfollowed["{A}"], nil, "Marker ohne Follow-Cue nicht gemeldet")
+  -- Antwort auf die Nachfrage: löschen (nur Marker ohne ++ mit Follow-Cue)
+  doc.drop_follow = { "{B}", "{A}" }
+  local r4 = P.apply(doc)
+  eq(cues_of(main), "1:Intro:RS:{A} 2:Big Hit:RS:{B} 3:Outro:RS:{C}", "Follow-Cue gelöscht, sonst nichts")
+  eq(r4.unfollowed, nil, "danach nichts mehr gemeldet")
+  check(r4.msg:find("Follow-Cue gelöscht: 2.1", 1, true), "Meldung nennt den gelöschten Cue: " .. tostring(r4.msg))
+  -- wieder ++: neuer Follow-Cue auf der frei gewordenen Nummer; Lösch-Liste gilt dann nicht
+  markers[2].follow = true
+  P.apply(doc)
+  check(cues_of(main):find("2.1:++Big Hit:RS:{B}+F", 1, true), "wieder ++: Follow-Cue 2.1 neu, trotz Lösch-Liste")
+  -- MA löscht den Cue nicht: Hinweis, weiter gemeldet
+  markers[2].follow = nil
+  MA.locked_cues = true
+  local r5 = P.apply(doc)
+  check(r5.warnings[1] and r5.warnings[1]:find("2.1 ließ sich nicht löschen", 1, true), "nicht gelöscht: Hinweis")
+  eq(r5.unfollowed and r5.unfollowed["{B}"], "2.1", "nicht gelöschter Follow-Cue weiter gemeldet")
+  MA.locked_cues = false
 end
 do
   local seq = reset()
@@ -391,6 +410,7 @@ do
     { tc = { no = 1 }, bumps = { { seq = 12, ev = { { -5, "Top", 1 } } } } },
     { tc = { no = 1, offset = 0 / 0 } },
     { tc = { no = 1 }, main = { seq = 11, markers = { { name = "x", t = 1 } } } },
+    { tc = { no = 1 }, drop_follow = { 5 } }, { tc = { no = 1 }, drop_follow = "{A}" },
   }
   for i, b in ipairs(bad) do
     b.v, b.project, b.takeover = protocol.VERSION, { id = "{O}", name = "Opening" }, true
@@ -715,5 +735,64 @@ do
   r = P.apply(doc)
   check(r.warnings[1] and r.warnings[1]:find("0 von 2 Events", 1, true), "bleibt er leer: Hinweis mit Anzahl")
   MA.lost_fills = 0
+end
+
+---------------------------------------------------------------- Fade und Delay der Main-Cues
+do
+  local seq = reset()
+  local main = seq(30, "Main")
+  local markers = { { id = "{A}", name = "Intro", t = 0 }, { id = "{B}", name = "Chorus", t = 4, fade = 1.5, delay = 0.5 },
+    { id = "{C}", name = "Drop", t = 8, fade = 2 } }
+  local doc = { tc = { no = 72, name = "T", offset = 0, duration = 20 }, main = { seq = 30, trigger = "Go+", markers = markers } }
+  local function sets() local n = 0 for _, c in ipairs(MA.cmds) do if c:find("^Set Sequence") then n = n + 1 end end return n end
+  local function part(no) for _, c in ipairs(main.kids) do if c.no == no * 1000 then return c.kids[1].props end end end
+  local r = P.apply(doc)
+  local b, c = part(2), part(3)
+  check(b.CueInFade == 1.5 and b.CueOutFade == "CueTiming" and b.CueInDelay == 0.5 and b.CueOutDelay == "CueTiming",
+    "Chorus: Fade 1,5 s, Delay 0,5 s, Out folgt In")
+  check(c.CueInFade == 2 and c.CueInDelay == 0, "Drop: nur Fade gesetzt")
+  eq(part(1).CueInFade, 0, "Intro ohne Zeiten unverändert")
+  eq(sets(), 2, "je Cue mit Zeiten ein Befehl")
+  eq(r.stats.main.timed, 2, "Zählung")
+  eq(#r.warnings, 0, "ohne Hinweis")
+  P.apply(doc)
+  eq(sets(), 2, "gleiche Zeiten: kein neuer Befehl (Live)")
+  markers[2].fade = 3
+  P.apply(doc)
+  eq(sets(), 3, "geänderte Zeit: ein Befehl")
+  eq(part(2).CueInFade, 3, "neues Fade")
+  check(MA.cmds[#MA.cmds]:find('Property "CueFade" 3$'), "nur das geänderte Fade gesendet: " .. MA.cmds[#MA.cmds])
+  part(2).CueOutFade = 7 -- in MA getrennt: Out mit eigener Zeit
+  P.apply(doc)
+  eq(sets(), 4, "Out getrennt eingestellt: ein Befehl")
+  eq(part(2).CueOutFade, "CueTiming", "danach folgt Out wieder In")
+  part(2).CueOutDelay = 0.5 -- Out getrennt, aber gleich dem Sollwert
+  P.apply(doc)
+  eq(sets(), 4, "Out mit gleicher Zahl: kein Befehl")
+  markers[2].fade = 4
+  MA.locked_times = true
+  local r2 = P.apply(doc)
+  check(r2.warnings[1] and r2.warnings[1]:find("Fade/Delay ließ sich nicht setzen (MA meldet Fade 3/wie In", 1, true),
+    "MA setzt nicht: Hinweis mit den Werten aus MA: " .. tostring(r2.warnings[1]))
+  MA.locked_times = false
+end
+
+---------------------------------------------------------------- MA lehnt das Cue-Ziel zuerst ab (Besitz)
+do
+  local seq = reset()
+  seq(30, "Main")
+  local markers = { { id = "{A}", name = "TC Start", t = 0 }, { id = "{B}", name = "Intro", t = 3.8 } }
+  local doc = { tc = { no = 71, name = "T", offset = 0, duration = 20 }, main = { seq = 30, name = "Main", trigger = "Go+", markers = markers } }
+  MA.busy_sets = 2
+  local r = P.apply(doc)
+  local evs = events_of(track_for(MA.tcs[71], MA.seqs[30]))
+  check(evs[1].props.CueDestination ~= nil and evs[2].props.CueDestination ~= nil, "Cue-Ziele beim nächsten Versuch gesetzt")
+  check(evs[1].props.CueDestination ~= evs[2].props.CueDestination, "jedes Event auf seinen Cue")
+  eq(#r.warnings, 0, "dann ohne Hinweis")
+  MA.busy_sets = 100
+  r = P.apply(doc)
+  local w = r.warnings[1] or ""
+  check(w:find("0 von 2 Events", 1, true) and w:find("Cannot get ownership", 1, true), "bleibt es abgelehnt: Hinweis mit Grund von MA: " .. w)
+  MA.busy_sets = 0
 end
 

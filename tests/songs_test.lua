@@ -24,13 +24,15 @@ local songs = require("ma3ts.songs")
 local project = { analyze = function(S)
   local doc = { v = protocol.VERSION, project = S.project_id and { id = S.project_id, name = S.project_name } or nil,
     tc = { no = S.tc_no }, content = active.content }
-  return { doc = doc, sig = json.encode(doc), markers = {}, pitches = {} }
+  return { doc = doc, sig = json.encode(doc), markers = active.markers or {}, pitches = {} }
 end }
 
 local clock = 100
 local net = { started = {} }
 function net:ready() return true end
-function net:start_sync(doc) self.started[#self.started + 1] = { id = doc.project.id, content = doc.content, takeover = doc.takeover } end
+function net:start_sync(doc)
+  self.started[#self.started + 1] = { id = doc.project.id, content = doc.content, takeover = doc.takeover, drop_follow = doc.drop_follow }
+end
 
 local song = songs.new({ settings = settings, project = project, net = net })
 local changes = 0
@@ -138,6 +140,36 @@ song:on_result({ ok = true, msg = "ok" })
 song.S.live = false
 song:changed(clock)
 
+---------------------------------------------------------------- Marker ohne ++, Follow-Cue in MA: Nachfrage
+do
+  active.markers = { { id = "{M}", name = "Chorus" }, { id = "{N}", name = "Bridge", follow = true } }
+  song:changed(clock)
+  local function answer(res) song:sync(); song:on_result(res) end -- Antwort von MA auf einen Sync
+  answer({ ok = true, msg = "ok", unfollowed = { ["{M}"] = "22.1" } })
+  local q = song:unfollowed()
+  check(#q == 1 and q[1].id == "{M}" and q[1].name == "Chorus" and q[1].cue == "22.1", "Nachfrage für Chorus und Cue 22.1")
+  song:drop_follow({ "{M}" })
+  local last = net.started[#net.started]
+  check(last.drop_follow and last.drop_follow[1] == "{M}", "Löschen sendet die Marker-ID")
+  song:on_result({ ok = true, msg = "gelöscht" })
+  eq(#song:unfollowed(), 0, "nach dem Löschen keine Nachfrage")
+  -- Behalten: keine Nachfrage mehr, im Projekt gespeichert
+  answer({ ok = true, msg = "ok", unfollowed = { ["{M}"] = "22.1" } })
+  song:keep_follow("{M}", clock)
+  eq(#song:unfollowed(), 0, "behalten: keine Nachfrage")
+  eq(json.decode(A.ext["MA3TimecodeSync/settings"]).keep_follow["{M}"], true, "Behalten im Projekt gespeichert")
+  answer({ ok = true, msg = "ok", unfollowed = { ["{M}"] = "22.1" } })
+  eq(song.S.keep_follow["{M}"], true, "solange MA ihn meldet, bleibt Behalten")
+  -- Marker wieder mit ++: MA meldet ihn nicht mehr, Behalten gilt nicht mehr
+  answer({ ok = true, msg = "ok" })
+  eq(song.S.keep_follow["{M}"], nil, "nicht mehr gemeldet: Behalten vergessen")
+  eq(json.decode(A.ext["MA3TimecodeSync/settings"]).keep_follow["{M}"], nil, "auch im Projekt")
+  answer({ ok = true, msg = "ok", unfollowed = { ["{N}"] = "30.1" } })
+  eq(#song:unfollowed(), 0, "Marker mit ++: keine Nachfrage")
+  active.markers = nil
+  song:changed(clock)
+end
+
 ---------------------------------------------------------------- gespeicherte Einstellungen ergänzen die Standardwerte
 do
   local old = new_tab("/songs/Teil.RPP", "Teil")
@@ -148,6 +180,7 @@ do
   ext_global["MA3TimecodeSync/global"] = json.encode({ ip = "10.0.0.2", artnet = { enabled = true } })
   local G = settings.load_global()
   check(G.ip == "10.0.0.2" and G.artnet.enabled and G.artnet.target == "ma" and G.artnet.scrub == true, "teilweise gespeichertes artnet ergänzt")
+  eq(G.artnet.stream, 0, "gespeichert ohne Stream ID: Master-Stream")
   ext_global["MA3TimecodeSync/global"] = json.encode({ artnet = "kaputt" })
   eq(type(settings.load_global().artnet), "table", "kaputter Wert ersetzt keine Tabelle")
 end

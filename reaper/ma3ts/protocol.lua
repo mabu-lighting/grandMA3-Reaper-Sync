@@ -291,7 +291,13 @@ function M.check_doc(doc)
     for _, m in ipairs(mn.markers or {}) do
       if type(m.id) ~= "string" or m.id == "" then return "Marker ohne ID" end
       if not time_ok(m.t) then return "Ungültige Marker-Zeit" end
+      if m.fade ~= nil and not time_ok(m.fade) then return "Ungültige Fade-Zeit" end
+      if m.delay ~= nil and not time_ok(m.delay) then return "Ungültige Delay-Zeit" end
     end
+  end
+  if not list_ok(doc.drop_follow, 5000) then return "Zu viele Follow-Cues zum Löschen" end
+  for _, id in ipairs(doc.drop_follow or {}) do
+    if type(id) ~= "string" or id == "" then return "Follow-Cue zum Löschen ohne Marker-ID" end
   end
   if not list_ok(doc.bumps, 1000) then return "Zu viele Bumps" end
   for _, b in ipairs(doc.bumps or {}) do

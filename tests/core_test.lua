@@ -99,6 +99,54 @@ do
   check(protocol.check_doc(doc) ~= nil, "Timecode-Nummer über dem Pool-Bereich abgelehnt")
 end
 
+---------------------------------------------------------------- Steuerbefehle im Markernamen: Fade, Delay, Follow
+do
+  local function pm(s)
+    local name, follow, t = core.parse_marker(s)
+    local function f(x) return x and (tostring(x.n) .. x.unit) or "-" end
+    return string.format("%s|%s|%s|%s", name, tostring(follow), f(t.f), f(t.d))
+  end
+  eq(pm("Chorus /f=2b /d=2b ++"), "Chorus|true|2b|2b", "Beispiel: Fade 2 Beats, Delay 2 Beats, Follow")
+  eq(pm("Chorus ++ /d=2b /f=2b"), "Chorus|true|2b|2b", "Reihenfolge egal")
+  eq(pm("/d=1t Chorus /f=2,6"), "Chorus|false|2.6s|1t", "Komma, Takte, Befehl vorne")
+  eq(pm("Hit++ /f=0.5s"), "Hit|true|0.5s|-", "++ direkt am Namen, Sekunden mit s")
+  eq(pm("Drop /F=4B"), "Drop|false|4b|-", "Großbuchstaben")
+  eq(pm("Drop /f=2x"), "Drop /f=2x|false|-|-", "unbekannte Einheit bleibt im Namen")
+  eq(pm("Drop /f=1,2,3"), "Drop /f=1,2,3|false|-|-", "unlesbare Zahl bleibt im Namen")
+  eq(pm("Drop /x=2"), "Drop /x=2|false|-|-", "unbekannter Befehl bleibt im Namen")
+  eq(pm("Intro"), "Intro|false|-|-", "ohne Befehle unverändert")
+
+  -- Tempo je Stelle: bis 10 s 120 BPM 4/4, danach 90 BPM 3/4
+  local function tempo(t) if t < 10 then return 120, 4 end return 90, 3 end
+  local ms = core.prepare_markers({
+    { id = "{A}", name = "A /f=2b /d=1t", t = 2 }, { id = "{B}", name = "B /f=1t", t = 12 },
+    { id = "{C}", name = "C /f=2,6", t = 14 }, { id = "{D}", name = "D", t = 16 } }, { tempo = tempo })
+  check(ms[1].fade == 1 and ms[1].delay == 2, "120 BPM 4/4: 2 Beats = 1 s, 1 Takt = 2 s")
+  eq(ms[2].fade, 2, "90 BPM 3/4: 1 Takt = 3 Beats = 2 s")
+  eq(ms[3].fade, 2.6, "Sekunden unabhängig vom Tempo")
+  check(ms[4].fade == nil and ms[4].delay == nil, "ohne Befehl und ohne Standard: MA unverändert")
+  check(ms[2].delay == nil, "nur Fade angegeben: Delay unverändert")
+  check(ms[1].own_times and not ms[4].own_times, "eigene Zeiten markiert")
+  local md = core.prepare_markers({ { id = "{A}", name = "A", t = 2 }, { id = "{B}", name = "B /f=1", t = 12 }, { id = "{C}", name = "C /d=1b", t = 12 } },
+    { tempo = tempo, fade = core.time_spec("1", "t") })
+  check(md[1].fade == 2 and md[1].delay == 0, "Standard 1 Takt bei 120 BPM 4/4: 2 s, Delay 0")
+  check(md[2].fade == 1 and md[2].delay == 0, "eigenes Fade schlägt den Standard")
+  check(md[3].fade == 2 and md[3].delay == 0.667, "Standard-Fade nach dem Tempo an der Stelle, eigenes Delay")
+  eq(core.time_spec("2,5", "b").n, 2.5, "Standardwert mit Komma")
+  eq(core.time_spec("2", "x"), nil, "unbekannte Einheit")
+
+  local doc = core.make_doc({ project_id = "{P}", project_name = "P", tc_no = 1, main_seq = 5 }, ms, {})
+  check(doc.main.markers[1].fade == 1 and doc.main.markers[1].delay == 2, "Zeiten im Sync-Dokument")
+  eq(doc.main.markers[1].fade_spec, nil, "nur Sekunden gehen an MA")
+  local protocol = require("ma3ts.protocol")
+  doc.v = protocol.VERSION
+  eq(protocol.check_doc(doc), nil, "Dokument mit Zeiten angenommen")
+  doc.main.markers[1].fade = -1
+  check(protocol.check_doc(doc) ~= nil, "negative Fade-Zeit abgelehnt")
+  doc.main.markers[1].fade, doc.main.markers[1].delay = 1, 0 / 0
+  check(protocol.check_doc(doc) ~= nil, "ungültige Delay-Zeit abgelehnt")
+end
+
 ---------------------------------------------------------------- Bump aktiv, Name einer Note
 do
   check(core.bump_active({ seq = 3, trigger = "Top" }), "mit Sequenz und Trigger aktiv")

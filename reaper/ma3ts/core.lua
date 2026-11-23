@@ -109,21 +109,73 @@ end
 -- Marker
 ---------------------------------------------------------------------------
 
--- markers: { {id=GUID, name=, t=Projektzeit}, ... } → nach Zeit sortiert, relativ zu time0
+-- Zeitangabe: Zahl (Komma oder Punkt) und Einheit s = Sekunden (Standard), b = Beats, t = Takte
+M.TIME_UNITS = { "s", "b", "t" }
+local TIME_UNIT = { s = true, b = true, t = true }
+
+function M.parse_number(s)
+  s = tostring(s or ""):gsub("%s", "")
+  if not s:match("^%d*[%.,]?%d+$") and not s:match("^%d+[%.,]$") then return nil end
+  return tonumber((s:gsub(",", ".")))
+end
+
+-- (Zahl, Einheit) → {n=, unit=} oder nil
+function M.time_spec(num, unit)
+  local n = M.parse_number(num)
+  unit = (unit or ""):lower()
+  if unit == "" then unit = "s" end
+  if not n or not TIME_UNIT[unit] then return nil end
+  return { n = n, unit = unit }
+end
+
+-- Dauer in Sekunden: Beats und Takte nach dem Tempo an der Stelle (bpm = Schläge pro Minute in der Einheit
+-- der Taktart, per_bar = Schläge pro Takt)
+function M.seconds(spec, bpm, per_bar)
+  if spec.unit == "s" then return round_ms(spec.n) end
+  local beats = spec.unit == "t" and spec.n * per_bar or spec.n
+  return round_ms(beats * 60 / bpm)
+end
+
+-- Steuerbefehle im Markernamen, Reihenfolge beliebig: "/f=2b" Cue-Fade, "/d=2,6" Cue-Delay, "++" am Ende
+-- = Follow-Cue. "Chorus /f=2b /d=2b ++" → "Chorus", follow, {f={n=2,unit="b"}, d=...}.
+-- Unlesbare Befehle bleiben im Namen stehen, damit sie in MA auffallen.
+function M.parse_marker(name)
+  local times = {}
+  name = M.clean(name):gsub("/([fdFD])=([%d%.,]+)(%a*)", function(k, num, unit)
+    local spec = M.time_spec(num, unit)
+    if not spec then return nil end
+    times[k:lower()] = spec
+    return ""
+  end)
+  name = M.clean(name)
+  local base = name:match("^(.-)%s*%+%+$")
+  if base then name = M.clean(base) end
+  return name, base ~= nil, times
+end
+
+--[[
+ markers: { {id=GUID, name=, t=Projektzeit}, ... } → nach Zeit sortiert, relativ zu time0
+ opts: time0; tempo(t) → bpm, per_bar an Projektzeit t (Standard 120, 4);
+       fade = Standard-Fade {n=, unit=} oder nil (dann bleiben Fade und Delay ohne Steuerbefehl in MA unverändert)
+ Rückgabe je Marker: {id, name, t, follow, fade = Sekunden|nil, delay = Sekunden|nil, fade_spec, delay_spec,
+   own_times = true, wenn der Marker selbst /f oder /d hat}
+]]
 function M.prepare_markers(markers, opts)
   opts = opts or {}
   local time0 = opts.time0 or 0
+  local tempo = opts.tempo or function() return 120, 4 end
   local out, seen = {}, {}
   for _, m in ipairs(markers) do
     if m.id and m.id ~= "" and not seen[m.id] then
       seen[m.id] = true
-      local name = M.clean(m.name)
-      -- "Hit++" → Cue "Hit" plus Follow-Cue "++Hit"
-      local base = name:match("^(.-)%s*%+%+$")
-      local follow = base ~= nil
-      if follow then name = base end
+      local name, follow, times = M.parse_marker(m.name)
       if name == "" then name = "Marker " .. tostring(m.num or (#out + 1)) end
-      out[#out + 1] = { id = m.id, name = name, t = round_ms(math.max(0, m.t - time0)), follow = follow or nil }
+      local fade_spec = times.f or opts.fade
+      local delay_spec = times.d or (opts.fade and { n = 0, unit = "s" }) or nil
+      local bpm, per_bar = tempo(m.t)
+      out[#out + 1] = { id = m.id, name = name, t = round_ms(math.max(0, m.t - time0)), follow = follow or nil,
+        fade = fade_spec and M.seconds(fade_spec, bpm, per_bar), delay = delay_spec and M.seconds(delay_spec, bpm, per_bar),
+        fade_spec = fade_spec, delay_spec = delay_spec, own_times = (times.f or times.d) and true or nil }
     end
   end
   table.sort(out, function(a, b) if a.t ~= b.t then return a.t < b.t end return a.id < b.id end)
@@ -145,9 +197,11 @@ end
  doc = {
    v = protocol.VERSION, project = { id=, name= }, tag = "Opening" | nil,
    tc = { no=, name=, offset=sek, duration=sek, slot=protocol.SLOTS | nil, slot_offset=sek | nil },
-   main = { seq=, name=, trigger=protocol.MAIN_TRIGGERS, markers={ {id=, name=, t=, follow=true|nil}, ... } } | nil,
+   main = { seq=, name=, trigger=protocol.MAIN_TRIGGERS,
+            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
    bumps = { {seq=, cue=?, name="Clap - Opening"|nil, note="Clap"|nil, ev={ {t, "Top", 1}, ... }}, ... },
    takeover = true | nil, force_names = true | nil,   -- setzt songs:sync für einen Sync
+   drop_follow = { Marker-ID, ... } | nil,            -- ebenso: Follow-Cues dieser Marker (ohne "++") löschen
  }
  Timecode und Main heißen nach dem Projekt ("Opening", "Main - Opening").
 ]]
@@ -163,7 +217,9 @@ function M.make_doc(info, markers, bumps)
   if info.main_seq and markers then
     doc.main = { seq = info.main_seq, name = M.main_name(info.project_name),
       trigger = info.main_trigger or protocol.MAIN_TRIGGERS[1], markers = {} }
-    for i, m in ipairs(markers) do doc.main.markers[i] = { id = m.id, name = m.name, t = m.t, follow = m.follow } end
+    for i, m in ipairs(markers) do
+      doc.main.markers[i] = { id = m.id, name = m.name, t = m.t, follow = m.follow, fade = m.fade, delay = m.delay }
+    end
   end
   for i, b in ipairs(bumps or {}) do
     local ev = {}

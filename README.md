@@ -16,7 +16,13 @@ Timecode-Workflow zwischen Reaper und grandMA3:
   aus der Show zur Auswahl.
 - **Live:** Jede Änderung in Reaper (Marker, Noten, Zuordnung) ist nach etwa einer halben Sekunde in MA.
 - **Follow-Cues:** Ein Marker „Hit++“ wird Cue „Hit“ (z. B. 11) plus Follow-Cue „++Hit“ direkt dahinter (11.1;
-  ist 11.1 belegt 11.01, dann 11.001 – immer vor dem nächsten Cue).
+  ist 11.1 belegt 11.01, dann 11.001 – immer vor dem nächsten Cue). Verliert der Marker das „++“, bleibt der
+  Follow-Cue in MA stehen, und Reaper fragt nach: *Löschen* löscht ihn in MA, *Behalten* lässt ihn stehen
+  (bis der Marker wieder „++“ bekommt und erneut verliert).
+- **Cue-Zeiten:** Steuerbefehle im Markernamen, Reihenfolge beliebig: `/f=` Cue Fade, `/d=` Cue Delay, `++` Follow-Cue.
+  Einheit `b` = Beats, `t` = Takte, `s` oder keine = Sekunden (Komma oder Punkt). Beispiel: „Chorus /f=2b /d=2b ++“ ergibt
+  Cue „Chorus“ mit Fade 2 Beats, Delay 2 Beats und Follow-Cue; „/f=2,6“ sind 2,6 Sekunden. Beats und Takte rechnet
+  Reaper mit Tempo und Taktart an der Stelle des Markers in Sekunden um (6/8: ein Beat ist eine Achtel).
 - **Art-Net-Timecode:** Reaper sendet beim Abspielen Art-Net-Timecode (OpTimeCode) und – optional – im Stopp jede
   Cursor-Position, sodass MA beim Springen in der Timeline mitgeht.
 - **Pro Song-Projekt:** Timecode, Main-Sequenz, Bumps, Live und Bildrate werden im jeweiligen Reaper-Projekt gespeichert;
@@ -106,6 +112,9 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
      oder *Eigener* (hh:mm:ss:ff). Weicht der Offset in MA vom TC-Start in Reaper ab, werden die Event-Zeiten passend
      verschoben. Die Sync-Meldung nennt den gesetzten Slot und Offset; ließ sich etwas nicht setzen, gibt es einen Hinweis.
 3. **Main** (Tab): Sequenz wählen (vorhanden oder neue Nummer) und Trigger Go+ oder Goto.
+   **Fade** ist der Standard für jeden Main-Cue: *Unverändert* (MA behält seine Zeiten, nur Marker mit `/f` oder `/d`
+   setzen Zeiten) oder ein Wert in *Sekunden*, *Beats* oder *Takte*; das Delay ist dann 0. Marker mit `/f` oder `/d`
+   haben eigene Zeiten. Die Spalte *Fade / Delay* zeigt die Zeiten je Marker, eigene hell, Standard grau.
 4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer) und den Trigger setzen. Bei Goto zusätzlich
    die Ziel-Cue-Nummer. Noten ohne Sequenz oder Trigger werden ignoriert.
 5. **Sync** klicken oder **Live** einschalten. Die Statuszeile darunter zeigt, ob MA aktuell ist; die volle Meldung des
@@ -142,12 +151,20 @@ Tag den alten. Der Tag selbst bleibt im Tag-Pool stehen.
 Oben mit dem Schalter **Art-Net** einschalten; daneben läuft dann die aktuelle Zeit mit.
 Im Tab **Timecode** unter *Art-Net senden*:
 - **Ziel:** MA-IP (aus der Verbindung), Broadcast (z. B. `2.255.255.255` oder `192.168.1.255`) oder eigene IP; Port 6454
+- **Stream ID:** 0 bis 255, Standard 0 (Master-Stream). Steht in jedem Paket in Byte 13 (Art-Net 4, Revision DK).
+  Gilt für diesen Rechner, wie das Ziel. Senden mehrere Rechner Timecode an ein MA, braucht jeder eine eigene Stream ID.
 - **Bildrate:** Auto (aus dem LTC-Item bzw. Projekt) oder fest 24 / 25 / 29,97 DF / 30 – pro Song gespeichert
 - **Im Stopp die Cursor-Position senden:** Jede Cursor-Bewegung im Stopp wird als einzelnes Timecode-Paket gesendet
 - Zeit = Reaper-Position + TC-Start (LTC-Item, Projekt-Offset oder manuell). Beim Abspielen geht ein Paket pro Frame
   raus, zusätzlich jede Sekunde ein Lebenszeichen.
 
-In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem Slot zuweisen.
+In MA (ab 2.4) den Empfang so einrichten (Menü *DMX Protocols* → *Art-Net*):
+1. Das richtige Interface wählen und **Enable Input** einschalten.
+2. Im Tab **Timecode** eine Zeile mit *Enabled* = Yes und *Mode* = Input anlegen.
+3. In dieser Zeile **Stream ID** auf denselben Wert wie in Reaper stellen und den **Timecode Slot** wählen.
+4. Den Timecode diesem TC-Slot zuweisen (Tab Timecode im Script: *TC-Slot*).
+
+MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Was in MA passiert
 
@@ -191,25 +208,36 @@ In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem S
   + 0.01, sonst + 0.001 – frei und vor dem nächsten Cue. Der Follow-Cue ist über die Notiz `RS:<Marker-ID>+F`
   gekoppelt; Umbenennen ändert auch ihn. Fällt das „++“ weg, bleibt er stehen (verwaist). Im Timecode feuert nur der
   Haupt-Cue; der Follow-Cue läuft automatisch danach.
+- **Cue-Zeiten:** Fade und Delay gelten für In und Out (`Set Sequence … Cue … Property "CueFade" … "CueDelay" …`).
+  Das Plugin sendet den Befehl nur, wenn die Zeit in MA abweicht. Follow-Cues bekommen keine Zeiten aus Reaper.
+  „CueFade x“ setzt `CueInFade` = x und `CueOutFade` = „CueTiming“ (Out folgt In), „CueDelay“ ebenso (MA-Systemtest
+  `time_key_auto`, an der Konsole bestätigt). Das Plugin prüft In und erwartet Out = „CueTiming“ oder dieselbe Zahl;
+  ist Out in MA getrennt eingestellt, setzt der nächste Sync es zurück. Eine Warnung nennt die Werte, die MA meldet.
 - Marker, deren Name mit `#` beginnt, werden ignoriert (abschaltbar).
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (436 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
-  - `core_test`: Marker, Follow-Marker, Bumps, Sync-Dokument (besteht die Prüfung des Plugins)
-  - `artnet_test`: Art-Net-Paket, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
+- Unit-Tests: `lua tests/run.lua` (508 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+  - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
+    Prüfung des Plugins)
+  - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
   - `protocol_test`: SHA-256/HMAC-Prüfvektoren, Schlüssel, Wiederholungsschutz, Teilen und Zusammensetzen, Plugin-Kopie
   - `plugin_test`: Plugin gegen nachgebaute MA-API (`tests/ma_mock.lua`): Cues, Tracks, Namen, Tags, TC-Slot, Besitz,
-    Eingabeprüfung, Server, Dialog, Macros, Transport
+    Eingabeprüfung, Server, Dialog, Macros, Transport, leer gebliebene Tracks, abgelehntes Cue-Ziel, Follow-Cue löschen
   - `net_test`: Reaper-Netzwerkmodul gegen das Plugin, mit und ohne Schlüssel, 300 Marker, Listen, falsche Version,
     Sendefehler
-  - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs: Tab-Wechsel, Live, Kopie, Altprojekt, Konflikt
+  - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs: Tab-Wechsel, Live, Kopie, Altprojekt, Konflikt,
+    Nachfrage zum Follow-Cue
 - Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
   veraltete Dateien)
 - Oberfläche: `bash tests/ui_smoke.sh` zeichnet alle Tabs in einer eigenen REAPER-Instanz (braucht REAPER und ReaImGui;
   die eigene REAPER-Einrichtung bleibt unberührt)
 - Reaper (isolierte Instanz, AMG-Projekt): Art-Net im Stopp bei Cursor-Sprüngen je ein Paket, beim Abspielen ein Paket
   pro Frame (47 Frames in 1,92 s, EBU 25); Song-Wechsel zwischen zwei Projekt-Tabs ohne Vermischung
+- Reaper (isolierte Instanz, 4.3.0), Tempo-Map 120 BPM 4/4, 90 BPM 3/4, 120 BPM 6/8: 2 Beats = 1 s und 1 Takt = 2 s
+  (4/4), 1 Takt = 2 s (3/4), 1 Takt = 1,5 s und 2 Beats = 0,5 s (6/8); Standard 1 Takt mit Delay 0
+- Reaper (isolierte Instanz, 4.1.0): gespeicherte Stream ID 7 geladen und in Byte 13 jedes Pakets (19 Bytes, OpCode
+  0x9700, Protokoll 14); neue Stream ID im Stopp sofort gesendet
 - Reaper-Fernsteuerung mit nachgebautem MA-Server: Play/Pause startet, „vor“/„zurück“ springen, Play/Pause pausiert
 - Reaper (isolierte Instanz, zwei Tabs): Live je Tab verschieden, Tab-Wechsel sendet nichts, Projekt im vorhandenen Tab
   öffnen übernimmt nichts und ändert nichts, Kopie und Altprojekt sind gesperrt
@@ -233,6 +261,10 @@ In MA dafür einen TC-Slot auf Art-Net-Eingang stellen und den Timecode diesem S
     ihre Cues
   - Paketverlust: 3000 Events, zwei Pakete absichtlich verworfen → nachgefordert, vollständig angewendet
   - Cue-Destinations der Main-Events zeigen auf die richtigen Cues
+- grandMA3-Konsole mit Plugin über das Netzwerk (Show des Anwenders, onPC Beta 2.5.74.5 im selben Netz): Plugin 4.0.0
+  meldete „Cue-Destination nur für 0 von 2 Events gesetzt“, MA meldete dazu „Cannot get ownership for …“. Plugin 4.0.1
+  versucht das Cue-Ziel nach kurzen Pausen erneut: Cue-Ziele gesetzt, keine Warnung mehr. Bleibt ein Ziel abgelehnt, nennt
+  die Warnung den Grund von MA; `ListOwnership` an der Konsole zeigt, wer das Objekt besitzt.
 - Aus Version 1 übertragen: Temp-Release und Top schalten beim Abspielen exakt mit echten Cues
   (Abweichung zur Live-Aufnahme ≤ 60 ms).
 

@@ -76,7 +76,8 @@ end
 
 function M:is_current() return self.last_sig ~= nil and self.last_sig == self.R.sig end
 
--- opts: takeover = Ziele trotz anderem Besitzer übernehmen, force_names = alle Namen neu setzen
+-- opts: takeover = Ziele trotz anderem Besitzer übernehmen, force_names = alle Namen neu setzen,
+--       drop_follow = Marker-IDs, deren Follow-Cue MA löschen soll
 -- Prüft das Dokument wie das Plugin und sendet es; was MA ablehnen würde, wird gar nicht erst gesendet.
 function M:sync(opts)
   if not self:can_sync() then return end
@@ -84,6 +85,7 @@ function M:sync(opts)
   for k, v in pairs(self.R.doc) do doc[k] = v end
   doc.takeover = opts and opts.takeover or nil
   doc.force_names = opts and opts.force_names or nil
+  doc.drop_follow = opts and opts.drop_follow or nil
   self.last_sig = self.R.sig
   local problem = protocol.check_doc(doc)
   if problem then
@@ -110,10 +112,39 @@ function M:on_result(res)
   end
   self.result = res
   if res.timeout then self.last_sig = nil end
+  -- "Behalten" gilt, solange MA den Follow-Cue als verwaist meldet (danach fragt Reaper wieder)
+  if res.ok and next(self.S.keep_follow) then
+    local uf, cleared = res.unfollowed or {}, false
+    for id in pairs(self.S.keep_follow) do
+      if not uf[id] then self.S.keep_follow[id], cleared = nil, true end
+    end
+    if cleared then self:save() end
+  end
   if res.conflict and self.S.live then
     self.S.live = false
     self:save()
   end
+end
+
+-- Follow-Cues in MA, deren Marker kein "++" mehr hat und die nicht behalten werden sollen:
+-- { {id=, name=, cue=}, ... } in Marker-Reihenfolge (Grundlage: letztes Ergebnis von MA)
+function M:unfollowed()
+  local out, uf = {}, self.result and self.result.unfollowed
+  if not uf then return out end
+  for _, m in ipairs(self.R.markers) do
+    if uf[m.id] and not m.follow and not self.S.keep_follow[m.id] then
+      out[#out + 1] = { id = m.id, name = m.name, cue = uf[m.id] }
+    end
+  end
+  return out
+end
+
+-- Antwort auf die Nachfrage: löschen (ein Sync mit Lösch-Liste) oder behalten
+function M:drop_follow(ids) self:sync({ drop_follow = ids }) end
+
+function M:keep_follow(id, now)
+  self.S.keep_follow[id] = true
+  self:changed(now)
 end
 
 function M:set_live(on, now)

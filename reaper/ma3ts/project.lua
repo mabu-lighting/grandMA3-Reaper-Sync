@@ -92,6 +92,12 @@ local function collect_notes(S)
   return notes, pitches
 end
 
+-- Tempo an Projektzeit t: Schläge pro Minute in der Einheit der Taktart (6/8: Achtel) und Schläge pro Takt
+local function tempo_at(t)
+  local per_bar = reaper.TimeMap_GetTimeSigAtTime(0, t)
+  return reaper.TimeMap2_GetDividedBpmAtTime(0, t), per_bar
+end
+
 local function collect_markers(S)
   local out = {}
   local i = 0
@@ -116,7 +122,8 @@ function M.analyze(S)
   local time0 = 0
   if offset < 0 then time0, offset = -offset, 0 end
   local notes, pitches = collect_notes(S)
-  local markers = core.prepare_markers(collect_markers(S), { time0 = time0 })
+  local fade = S.main.fade_unit ~= "keep" and core.time_spec(S.main.fade, S.main.fade_unit) or nil
+  local markers = core.prepare_markers(collect_markers(S), { time0 = time0, tempo = tempo_at, fade = fade })
   local mapping = {}
   for k, b in pairs(S.bumps) do
     local pi = tonumber(k)

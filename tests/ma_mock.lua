@@ -13,6 +13,7 @@ local function obj(class, name, parent)
   local mt = {}
   function o:Count() return #self.kids end
   function o:Children() return self.kids end
+  function o:Ptr(i) return self.kids[i] end
   function o:GetClass() return self.class end
   function o:Parent() return self.parent end
   function o:Addr() return "obj" .. self.uid end
@@ -27,12 +28,21 @@ local function obj(class, name, parent)
       local prev = idx and self.parent.kids[idx - 1]
       if prev and prev.no and prev.no >= n and idx == #self.parent.kids then n = (prev.no // 1000 + 1) * 1000 end
       self.no = n
+    elseif k == "CueDestination" and MA.busy_sets > 0 then
+      -- wie MA auf der Konsole im Netzwerk (beobachtet): Besitz noch nicht da, Set scheitert mit Fehler
+      MA.busy_sets = MA.busy_sets - 1
+      error("Cannot get ownership for " .. self:Addr())
     else self.props[k] = v end
   end
   local function new_child(self, cls, at)
     local c = obj(cls, cls .. " " .. (#self.kids + 1), self)
     if cls == "TrackGroup" then c:Append("MarkerTrack"); c:Append("Track") end -- MA-Standardinhalt
     if cls == "Cue" then c.no = ((self.kids[#self.kids] and self.kids[#self.kids].no or 0) // 1000 + 1) * 1000 end
+    if cls == "Cue" then -- wie MA: Cue-Teil 0 mit den Cue-Zeiten
+      local part = obj("Part", "Part 0", c)
+      part.props = { CueInFade = 0, CueOutFade = "CueTiming", CueInDelay = 0, CueOutDelay = "CueTiming" } -- Out folgt In
+      c.kids[1] = part
+    end
     if at then table.insert(self.kids, at, c) else self.kids[#self.kids + 1] = c end
     return c
   end
@@ -80,7 +90,7 @@ end
 local function reset()
   MA.dp = obj("DataPool", "Default")
   MA.seqpool = obj("Sequences", "Sequences", MA.dp)
-  MA.seqs, MA.cmds, MA.imports, MA.tags, MA.lost_fills = {}, {}, 0, {}, 0
+  MA.seqs, MA.cmds, MA.imports, MA.tags, MA.lost_fills, MA.busy_sets, MA.locked_cues, MA.locked_times = {}, {}, 0, {}, 0, 0, false, false
   -- Timecode-Pool: Index nach Nummer, Children() wie in MA
   MA.tcs = setmetatable({}, { __index = { Children = function(self)
     local t = {} for _, v in pairs(self) do t[#t + 1] = v end return t
@@ -141,6 +151,24 @@ _G.Cmd = function(c)
   if n then local t = obj("Timecode", "Timecode " .. n); t.no = tonumber(n); MA.tcs[tonumber(n)] = t end
   local tno, tlabel = c:match('^Label Timecode (%d+) "(.*)"$')
   if tno then MA.tcs[tonumber(tno)].name = ma_strip(tlabel) end
+  local tno2, tcue, tprops = c:match('^Set Sequence (%d+) Cue ([%d%.]+) Property (.+)$')
+  if tno2 and not MA.locked_times then
+    for _, q in ipairs(MA.seqs[tonumber(tno2)].kids) do
+      if q.no == math.floor(tonumber(tcue) * 1000 + 0.5) then
+        local part = q.kids[1].props
+        for k, v in tprops:gmatch('"(%w+)" ([%d%.]+)') do
+          -- wie MA: In bekommt den Wert, Out folgt In ("CueTiming")
+          if k == "CueFade" then part.CueInFade, part.CueOutFade = tonumber(v), "CueTiming" end
+          if k == "CueDelay" then part.CueInDelay, part.CueOutDelay = tonumber(v), "CueTiming" end
+        end
+      end
+    end
+  end
+  local dno, dcue = c:match('^Delete Sequence (%d+) Cue ([%d%.]+) /NC$')
+  if dno and not MA.locked_cues then
+    local kids = MA.seqs[tonumber(dno)].kids
+    for i = #kids, 1, -1 do if kids[i].no == math.floor(tonumber(dcue) * 1000 + 0.5) then table.remove(kids, i) end end
+  end
   local sno, cno, clabel = c:match('^Label Sequence (%d+) Cue ([%d%.]+) "(.*)"$')
   if sno then
     for _, q in ipairs(MA.seqs[tonumber(sno)].kids) do if q.no == math.floor(tonumber(cno) * 1000 + 0.5) then q.name = ma_strip(clabel) end end

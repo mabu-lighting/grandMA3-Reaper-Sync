@@ -5,6 +5,17 @@ local M = {}
 
 M.PORT = 6454
 
+-- Stream ID (Art-Net 4, Revision DK: Byte 13, früher Filler2): trennt mehrere Timecode-Streams, 0 = Master.
+-- grandMA3 (ab 2.4) ordnet je Eingangszeile eine Stream ID einem Timecode-Slot zu und verwirft andere Streams.
+M.STREAM_MAX = 255
+
+-- Eingabe → gültige Stream ID (ganze Zahl 0 bis 255, sonst 0)
+function M.stream_id(v)
+  v = math.tointeger(tonumber(v))
+  if not v or v < 0 or v > M.STREAM_MAX then return 0 end
+  return v
+end
+
 -- Art-Net-Typen: 0 = Film 24, 1 = EBU 25, 2 = DF 29,97, 3 = SMPTE 30
 M.RATES = {
   { id = "24",    label = "24",       type = 0, fps = 24 },
@@ -61,8 +72,8 @@ function M.text(sec, rate)
 end
 
 -- ArtTimeCode-Paket (19 Bytes)
-function M.packet(h, m, s, f, rate)
-  return "Art-Net\0" .. string.char(0x00, 0x97, 0, 14, 0, 0, f, s, m, h, rate.type)
+function M.packet(h, m, s, f, rate, stream)
+  return "Art-Net\0" .. string.char(0x00, 0x97, 0, 14, 0, M.stream_id(stream), f, s, m, h, rate.type)
 end
 
 -- Bildrate: feste Wahl ("24", "25", "29.97", "30") oder aus der Bildrate des Projekts ("auto")
@@ -92,19 +103,20 @@ function Sender:close()
 end
 
 -- Jeden Frame aufrufen. Gesendet wird, sobald sich etwas ändert (Frame, Ziel, Bildrate, Einstellung):
--- beim Abspielen zusätzlich jede Sekunde ein Lebenszeichen, im Stopp nur mit scrub. o = { enabled, ip, scrub }
+-- beim Abspielen zusätzlich jede Sekunde ein Lebenszeichen, im Stopp nur mit scrub. o = { enabled, ip, scrub, stream }
 function Sender:tick(now, sec, playing, rate, o)
   local h, m, s, f = M.to_tc(sec, rate)
   self.text = M.format(h, m, s, f, rate.drop)
   if not (o.enabled and self.sock) or sec < 0 then self.last_key = nil; return end
-  local key = table.concat({ self.text, tostring(o.ip), rate.id, tostring(o.scrub) }, "|")
+  local stream = M.stream_id(o.stream)
+  local key = table.concat({ self.text, tostring(o.ip), rate.id, tostring(o.scrub), stream }, "|")
   local fresh = key ~= self.last_key
   self.last_key = key
   local send
   if playing then send = fresh or now - self.last_send > 1.0 else send = o.scrub and fresh end
   if not send then return end
   if not valid_ipv4(o.ip) then self.err = "Keine gültige Ziel-IP"; return end
-  local ok, e = self.sock:sendto(M.packet(h, m, s, f, rate), o.ip, M.PORT)
+  local ok, e = self.sock:sendto(M.packet(h, m, s, f, rate, stream), o.ip, M.PORT)
   if ok then self.err, self.last_send = nil, now else self.err = tostring(e) end
 end
 

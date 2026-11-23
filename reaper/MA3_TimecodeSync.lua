@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.0.0
+-- @version 4.3.2
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -8,6 +8,14 @@
 -- Dieses Script ist nur Oberfläche und Schleife. Song-Zustand und Sync: ma3ts/songs.lua.
 
 local SCRIPT_DIR = debug.getinfo(1, "S").source:match("^@(.*[/\\])") or ""
+
+-- Version aus dem Kopf dieses Scripts ("-- @version"), dieselbe Angabe, die Installer und ReaPack lesen
+local SCRIPT_VERSION = (function()
+  local fh = io.open(debug.getinfo(1, "S").source:sub(2))
+  local head = fh and fh:read(300) or ""
+  if fh then fh:close() end
+  return head:match("@version%s+(%S+)") or "?"
+end)()
 package.path = SCRIPT_DIR .. "?.lua;" .. package.path
 local core = require("ma3ts.core")
 local protocol = require("ma3ts.protocol")
@@ -205,6 +213,15 @@ local function segmented(id, options, current)
   return changed, value
 end
 
+-- segmented() über Paare {Wert, Beschriftung}
+local function choice(id, pairs_, current)
+  local labels, cur = {}, nil
+  for i, p in ipairs(pairs_) do labels[i] = p[2]; if p[1] == current then cur = p[2] end end
+  local c, l = segmented(id, labels, cur or labels[1])
+  if c then for _, p in ipairs(pairs_) do if p[2] == l then return true, p[1] end end end
+  return false, current
+end
+
 local function primary_button(label, w, h, enabled)
   ImGui.PushStyleColor(ctx, ImGui.Col_Button, enabled and C.accent or C.panel2)
   ImGui.PushStyleColor(ctx, ImGui.Col_ButtonHovered, enabled and C.accent_hi or C.panel2)
@@ -326,8 +343,14 @@ local function connection_popup()
     ImGui.TextColored(ctx, C.red, problem)
   end
   if net and net.connected and net.info then
-    text_dim(string.format("MA %s  ·  Plugin %s", tostring(net.info.ma), tostring(net.info.plugin)))
+    local txt = string.format("MA %s  ·  Plugin %s  ·  Script %s", tostring(net.info.ma), tostring(net.info.plugin), SCRIPT_VERSION)
+    if tostring(net.info.plugin) == SCRIPT_VERSION then text_dim(txt)
+    else
+      ImGui.TextColored(ctx, C.warn, txt)
+      hint("Plugin und Script haben verschiedene Versionen. In MA das Plugin aus der Bibliothek neu importieren und starten.")
+    end
   else
+    text_dim("Script " .. SCRIPT_VERSION .. "  ·  onPC: Menu › Network › MA-Net Interface setzen")
     text_dim("onPC: Menu › Network › MA-Net Interface setzen")
   end
 end
@@ -431,6 +454,21 @@ local function status_line()
   end
 end
 
+-- Nachfrage je Marker, der kein "++" mehr hat, dessen Follow-Cue aber noch in MA steht
+local function follow_prompt()
+  if S._pending then return end
+  for _, f in ipairs(song:unfollowed()) do
+    status_dot(C.warn)
+    ImGui.Text(ctx, string.format('"%s" ohne ++: Follow-Cue %s in MA löschen?', f.name, f.cue))
+    ImGui.SameLine(ctx, 0, 12)
+    if ImGui.SmallButton(ctx, "Löschen##drop" .. f.id) and song:can_sync() then song:drop_follow({ f.id }) end
+    hint("Löscht den Cue in MA. Programmierte Werte darin gehen verloren.")
+    ImGui.SameLine(ctx)
+    if ImGui.SmallButton(ctx, "Behalten##keep" .. f.id) then song:keep_follow(f.id, reaper.time_precise()) end
+    hint("Der Cue bleibt in MA, mit Trigger Follow. Reaper fragt wieder, wenn der Marker erneut ++ bekommt und verliert.")
+  end
+end
+
 local function sync_card()
   local vis = card_begin("sync")
   if vis then
@@ -462,8 +500,41 @@ local function sync_card()
 
     ImGui.Spacing(ctx)
     status_line()
+    follow_prompt()
   end
   card_end(vis)
+end
+
+local FADE_UNITS = { { "keep", "Unverändert" }, { "s", "Sekunden" }, { "b", "Beats" }, { "t", "Takte" } }
+
+local function num_text(n) return (string.format("%g", n):gsub("%.", ",")) end
+
+-- "1,00 s" oder "2b = 1,00 s"
+local function time_text(spec, sec)
+  local s = string.format("%.2f s", sec):gsub("%.", ",")
+  if spec.unit == "s" then return s end
+  return string.format("%s%s = %s", num_text(spec.n), spec.unit, s)
+end
+
+-- Standard-Fade der Main-Cues: Beats und Takte nach dem Tempo an der Stelle des Markers
+local function fade_row()
+  ImGui.AlignTextToFramePadding(ctx); text_dim("Fade"); ImGui.SameLine(ctx, 0, 34)
+  local c1, unit = choice("mfade", FADE_UNITS, S.main.fade_unit)
+  if c1 then S.main.fade_unit = unit; edited = true end
+  if S.main.fade_unit == "keep" then
+    ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
+    text_dim("nur Marker mit /f oder /d")
+    return
+  end
+  ImGui.SameLine(ctx)
+  ImGui.SetNextItemWidth(ctx, 64)
+  local done, typed = lazy_input("##mfade", "0", "mfade", num_text(S.main.fade))
+  if done then
+    local n = core.parse_number(typed)
+    if n then S.main.fade = n; edited = true end
+    ui.buf.mfade = num_text(S.main.fade)
+  end
+  hint("Standard für jeden Main-Cue. Delay ist dann 0. Marker mit /f oder /d haben eigene Zeiten.")
 end
 
 local function tab_main()
@@ -480,6 +551,7 @@ local function tab_main()
   ImGui.AlignTextToFramePadding(ctx); text_dim("Trigger"); ImGui.SameLine(ctx)
   local c3, trig = segmented("mtrig", protocol.MAIN_TRIGGERS, S.main.trigger)
   if c3 then S.main.trigger = trig; edited = true end
+  fade_row()
   ImGui.Spacing(ctx)
 
   if #R.markers == 0 then
@@ -487,10 +559,11 @@ local function tab_main()
     return
   end
   local flags = ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY | ImGui.TableFlags_BordersInnerH | ImGui.TableFlags_PadOuterX
-  if ImGui.BeginTable(ctx, "markers", 3, flags, 0, -ImGui.GetTextLineHeightWithSpacing(ctx) - 4) then
+  if ImGui.BeginTable(ctx, "markers", 4, flags, 0, -ImGui.GetTextLineHeightWithSpacing(ctx) - 4) then
     ImGui.TableSetupScrollFreeze(ctx, 0, 1)
     ImGui.TableSetupColumn(ctx, "Timecode", ImGui.TableColumnFlags_WidthFixed, 100)
     ImGui.TableSetupColumn(ctx, "Marker", ImGui.TableColumnFlags_WidthStretch)
+    ImGui.TableSetupColumn(ctx, "Fade / Delay", ImGui.TableColumnFlags_WidthFixed, 190)
     ImGui.TableSetupColumn(ctx, "Cue", ImGui.TableColumnFlags_WidthFixed, 70)
     ImGui.TableHeadersRow(ctx)
     local cues = song.result and song.result.cues or {}
@@ -504,11 +577,17 @@ local function tab_main()
         ImGui.TextColored(ctx, C.accent, "+ Follow")
       end
       ImGui.TableNextColumn(ctx)
+      local parts = {}
+      if m.fade then parts[#parts + 1] = "F " .. time_text(m.fade_spec, m.fade) end
+      if m.delay and m.delay > 0 then parts[#parts + 1] = "D " .. time_text(m.delay_spec, m.delay) end
+      local txt = #parts > 0 and table.concat(parts, "  ") or "–"
+      if m.own_times then ImGui.Text(ctx, txt) else text_dim(txt) end
+      ImGui.TableNextColumn(ctx)
       if cues[m.id] then ImGui.Text(ctx, cues[m.id]) else text_dim("neu") end
     end
     ImGui.EndTable(ctx)
   end
-  ImGui.TextColored(ctx, C.faint, "Marker \"Name++\" erzeugt zusätzlich einen Follow-Cue")
+  ImGui.TextColored(ctx, C.faint, "Marker \"Name ++ /f=2b /d=1t\": Follow-Cue, Fade 2 Beats, Delay 1 Takt  ·  /f=2,6 = 2,6 s")
 end
 
 local function trigger_combo(id, current)
@@ -598,14 +677,6 @@ local ARTNET_TARGETS = { { "ma", "MA-IP" }, { "broadcast", "Broadcast" }, { "cus
 local ARTNET_RATES = { { "auto", "Auto" } }
 for _, r in ipairs(artnet.RATES) do ARTNET_RATES[#ARTNET_RATES + 1] = { r.id, r.label } end
 
--- segmented() über Paare {Wert, Beschriftung}
-local function choice(id, pairs_, current)
-  local labels, cur = {}, nil
-  for i, p in ipairs(pairs_) do labels[i] = p[2]; if p[1] == current then cur = p[2] end end
-  local c, l = segmented(id, labels, cur or labels[1])
-  if c then for _, p in ipairs(pairs_) do if p[2] == l then return true, p[1] end end end
-  return false, current
-end
 
 local function tab_timecode()
   section("Timecode in MA", true)
@@ -651,6 +722,12 @@ local function tab_timecode()
     local c11, ip = ImGui.InputTextWithHint(ctx, "##an_ip", key == "broadcast" and "2.255.255.255" or "192.168.1.10", G.artnet[key])
     if c11 then G.artnet[key] = ip; edited = true end
   end
+  row_label("Stream ID", x0)
+  ImGui.SetNextItemWidth(ctx, 110)
+  local c14, sid = ImGui.InputInt(ctx, "##an_sid", artnet.stream_id(G.artnet.stream), 1)
+  if c14 then G.artnet.stream = math.max(0, math.min(artnet.STREAM_MAX, sid)); edited = true end
+  ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
+  text_dim("0 = Master. In MA dieselbe Stream ID (Art-Net, Tab Timecode)")
   row_label("Bildrate", x0)
   local c12, rate = choice("an_r", ARTNET_RATES, S.artnet_rate)
   if c12 then S.artnet_rate = rate; edited = true end
@@ -743,7 +820,7 @@ local function frame()
   local playing = (state & 1) == 1 or (state & 4) == 4
   local pos = playing and reaper.GetPlayPosition() or reaper.GetCursorPosition()
   an:tick(now, pos + song.R.raw_offset, playing, artnet.rate(song.S.artnet_rate, song.R.fps),
-    { enabled = G_.artnet.enabled, ip = artnet_target(G_), scrub = G_.artnet.scrub })
+    { enabled = G_.artnet.enabled, ip = artnet_target(G_), scrub = G_.artnet.scrub, stream = G_.artnet.stream })
 
   local ncol, nvar = push_theme()
   ImGui.SetNextWindowSize(ctx, 760, 680, ImGui.Cond_FirstUseEver)
