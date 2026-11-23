@@ -19,7 +19,8 @@ function M.defaults()
     tag = "",             -- Tag in MA für alle Sequenzen des Songs
     tc_no = nil,          -- neue Projekte haben bewusst kein Ziel
     main = { enabled = true, seq = nil, trigger = protocol.MAIN_TRIGGERS[1],
-      fade_unit = "keep", fade = 0 }, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | core.TIME_UNITS
+      fade_unit = "keep", fade = 0, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | core.TIME_UNITS
+      flags = true },               -- Fade und Delay als Fahnen in der Ruler-Lane "MA3 Fades" (ma3ts.flags)
     bumps = {},           -- ["pitch"] = { seq=, trigger=, cue=, enabled=, label= }
     tc_mode = "auto", tc_manual = "00:00:00:00",
     track_filter = "", skip_muted = true, skip_muted_tracks = false, skip_hash_markers = true,

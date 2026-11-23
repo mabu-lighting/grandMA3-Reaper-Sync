@@ -52,7 +52,45 @@ local STEPS = {
   [115] = function(song) song.result = { ok = false, msg = "Fehler", time = "12:00:00" } end,
 }
 
+-- Fade-Fahnen: Regionen in der Ruler-Lane "MA3 Fades"; Marker des Projekts zählen mit (dürfen sich nicht ändern)
+local function flag_state()
+  local lane
+  for i = 0, reaper.GetSetProjectInfo(0, "RULER_LANE_COUNT", 0, false) - 1 do
+    local _, nm = reaper.GetSetProjectInfo_String(0, "RULER_LANE_NAME:" .. i, "", false)
+    if nm == "MA3 Fades" then lane = i end
+  end
+  local names, markers = {}, 0
+  for i = 0, reaper.GetNumRegionsOrMarkers(0) - 1 do
+    local rm = reaper.GetRegionOrMarker(0, i, "")
+    local function v(k) return reaper.GetRegionOrMarkerInfo_Value(0, rm, k) end
+    if v("B_ISREGION") ~= 1 then markers = markers + 1
+    elseif v("I_LANENUMBER") == lane then
+      local _, nm = reaper.GetSetRegionOrMarkerInfo_String(0, rm, "P_NAME", "", false)
+      names[#names + 1] = string.format("%s@%.2f-%.2f", nm, v("D_STARTPOS"), v("D_ENDPOS"))
+    end
+  end
+  local hidden = lane and reaper.GetSetProjectInfo(0, "RULER_LANE_HIDDEN:" .. lane, 0, false) or -1
+  return lane, table.concat(names, ", "), markers, hidden
+end
+local FLAGS_ON = "Fade 1t@4.00-6.00, Fade 1t@8.00-10.00, Fade 1t@12.00-14.00, Delay 1t@16.00-18.00, "
+  .. "Fade 2b@18.00-19.00, Fade 2,6 s@20.00-22.60"
+
 local n, fails = 0, 0
+local function expect(ok, fmt, ...) if not ok then fails = fails + 1; L("FEHLER " .. fmt, ...) end end
+STEPS[117] = function()
+  local lane, names, markers, hidden = flag_state()
+  L("Fahnen an: Lane %s, versteckt %s, %s; Marker %d; Undo %s", tostring(lane), tostring(hidden), names, markers,
+    tostring(reaper.Undo_CanUndo2(0)))
+  expect(names == FLAGS_ON, "Fahnen: erwartet %s", FLAGS_ON)
+  expect(markers == 5, "Marker des Projekts: %d statt 5", markers)
+end
+STEPS[118] = function(song) song.S.main.flags = false; song:changed(reaper.time_precise()) end
+STEPS[121] = function()
+  local lane, names, _, hidden = flag_state()
+  L("Fahnen aus: Lane %s, versteckt %s, Regionen \"%s\"", tostring(lane), tostring(hidden), names)
+  expect(names == "" and hidden == 1, "ausgeschaltete Fahnen nicht leer und versteckt")
+end
+
 local function tick()
   n = n + 1
   local tab = math.floor(n / 15) % 4 + 1
@@ -64,6 +102,13 @@ local function tick()
     if fails < 5 then L("FEHLER Tab %d Frame %d: %s", tab, n, tostring(ef)) end
   end
   if n < 130 then reaper.defer(tick) return end
+  -- Der Art-Net-Schalter darf nicht wandern: gleiche Breite für jede Zeit, auch bei schmalen Ziffern wie 1
+  L("Schrift: \"11\" %.1f px, \"00\" %.1f px", api.text_width("11"), api.text_width("00"))
+  local w0 = api.switch_width("Art-Net", "00:00:00:00")
+  for _, t in ipairs({ "11:11:11:11", "--:--:--:--", "01;23;45;29", "23:59:59:24" }) do
+    local w = api.switch_width("Art-Net", t)
+    if math.abs(w - w0) > 0.01 then fails = fails + 1; L("FEHLER Art-Net-Schalter %s: %.2f px statt %.2f px", t, w, w0) end
+  end
   L("ENDE %d Frames, %d Fehler, Art-Net %s", n, fails, tostring(api.artnet.text))
   log:close()
   reaper.Main_OnCommand(40004, 0) -- REAPER beenden

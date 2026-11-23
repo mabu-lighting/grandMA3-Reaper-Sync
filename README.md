@@ -115,6 +115,13 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    **Fade** ist der Standard für jeden Main-Cue: *Unverändert* (MA behält seine Zeiten, nur Marker mit `/f` oder `/d`
    setzen Zeiten) oder ein Wert in *Sekunden*, *Beats* oder *Takte*; das Delay ist dann 0. Marker mit `/f` oder `/d`
    haben eigene Zeiten. Die Spalte *Fade / Delay* zeigt die Zeiten je Marker, eigene hell, Standard grau.
+   **Fahnen** (Schalter neben *Fade*, Standard an) zeigt Fade und Delay auch in der Zeitleiste: als Regionen in einer
+   eigenen Ruler-Lane „MA3 Fades“. Das Delay beginnt am Marker (dunkelgrau), der Fade folgt danach (türkis bei eigenen
+   Zeiten, grau beim Standard). Die Lane ist gesperrt, damit man die Fahnen nicht versehentlich verschiebt. Das Script
+   gleicht sie bei jeder Änderung mit den Markern ab; andere Lanes, Marker und Regionen bleiben unberührt. Ist das Lineal
+   zu niedrig, klappt REAPER die Lanes zusammen: das Lineal dann höher ziehen. Schalter aus: Lane leer und versteckt.
+   Hinweise: Die Fahnen sind echte Regionen im Projekt. Sie bekommen Regionsnummern und erscheinen im Region/Marker
+   Manager; beim Rendern mit *All project regions* würden sie mitgerendert. Braucht REAPER mit Ruler-Lanes (7.79 geprüft).
 4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer) und den Trigger setzen. Bei Goto zusätzlich
    die Ziel-Cue-Nummer. Noten ohne Sequenz oder Trigger werden ignoriert.
 5. **Sync** klicken oder **Live** einschalten. Die Statuszeile darunter zeigt, ob MA aktuell ist; die volle Meldung des
@@ -219,7 +226,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (514 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (555 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
     Prüfung des Plugins)
   - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
@@ -230,10 +237,17 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
     Sendefehler
   - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs: Tab-Wechsel, Live, Kopie, Altprojekt, Konflikt,
     Nachfrage zum Follow-Cue
+  - `flags_test`: Fade-Fahnen gegen nachgebaute Lane- und Regionen-API: Plan aus Markern, eigene Lane, nur Abweichungen
+    ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER
 - Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
   veraltete Dateien)
 - Oberfläche: `bash tests/ui_smoke.sh` zeichnet alle Tabs in einer eigenen REAPER-Instanz (braucht REAPER und ReaImGui;
-  die eigene REAPER-Einrichtung bleibt unberührt)
+  die eigene REAPER-Einrichtung bleibt unberührt). Prüft auch, dass der Art-Net-Schalter bei jeder Zeit gleich breit
+  bleibt: Die Schrift hat verschieden breite Ziffern („11“ 12 px, „00“ 16 px), darum steht die Zeit in festen Zellen.
+  Prüft auch die Fade-Fahnen im echten REAPER: sechs Fahnen an den erwarteten Stellen (120 BPM 4/4), fünf Marker
+  unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt.
+- REAPER 7.79 (isolierte Instanz), Ruler-Lane-API gemessen: Lanes ab 0, `RULER_LANE_ORDER:<Anzahl>` = -1 hängt eine
+  Lane an, `AddRegionOrMarker` + `I_LANENUMBER` legt Regionen hinein (auch in eine gesperrte Lane), kein Undo-Punkt.
 - Reaper (isolierte Instanz, AMG-Projekt): Art-Net im Stopp bei Cursor-Sprüngen je ein Paket, beim Abspielen ein Paket
   pro Frame (47 Frames in 1,92 s, EBU 25); Song-Wechsel zwischen zwei Projekt-Tabs ohne Vermischung
 - Reaper (isolierte Instanz, 4.3.0), Tempo-Map 120 BPM 4/4, 90 BPM 3/4, 120 BPM 6/8: 2 Beats = 1 s und 1 Takt = 2 s

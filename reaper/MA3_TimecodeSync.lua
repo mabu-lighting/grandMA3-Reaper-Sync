@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.3.3
+-- @version 4.4.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -24,6 +24,7 @@ local artnet = require("ma3ts.artnet")
 local settings = require("ma3ts.settings")
 local project = require("ma3ts.project")
 local songs = require("ma3ts.songs")
+local flags = require("ma3ts.flags")
 
 if not reaper.ImGui_CreateContext then
   reaper.MB("Dieses Skript braucht die Erweiterung ReaImGui (über ReaPack installieren).", "MA3 Timecode Sync", 0)
@@ -183,17 +184,59 @@ local function pill(id, label, col)
   return clicked
 end
 
--- Schalter; gibt (geändert, neuer Wert) zurück
-local function switch(id, value, label)
-  local h, w = 20, 36
+-- Laufende Werte wie ein Timecode in festen Zellen: Die Schrift hat verschieden breite Ziffern, sonst wandert
+-- bei jedem Frame alles daneben. Ziffern und "-" (Platzhalter für Ziffern) teilen eine Zelle, ebenso : ; .
+local function cell_of(ch)
+  if ch:match("^[%d%-]$") then return "digit" end
+  if ch:match("^[:;%.]$") then return "sep" end
+  return nil
+end
+
+local function cell_widths()
+  local w = { digit = ImGui.CalcTextSize(ctx, "-"), sep = 0 }
+  for d = 0, 9 do w.digit = math.max(w.digit, (ImGui.CalcTextSize(ctx, tostring(d)))) end
+  for _, c in ipairs({ ":", ";", "." }) do w.sep = math.max(w.sep, (ImGui.CalcTextSize(ctx, c))) end
+  return w
+end
+
+local function fixed_width(s)
+  local cw, w = cell_widths(), 0
+  for ch in s:gmatch(utf8.charpattern) do w = w + (cw[cell_of(ch)] or ImGui.CalcTextSize(ctx, ch)) end
+  return w
+end
+
+local function draw_fixed(dl, x, y, col, s)
+  local cw = cell_widths()
+  for ch in s:gmatch(utf8.charpattern) do
+    local tw = ImGui.CalcTextSize(ctx, ch)
+    local w = cw[cell_of(ch)] or tw
+    ImGui.DrawList_AddText(dl, x + (w - tw) / 2, y, col, ch)
+    x = x + w
+  end
+end
+
+-- Schalter mit Beschriftung und optional einem laufenden Wert dahinter (feste Zellen, siehe draw_fixed)
+local SWITCH_W, SWITCH_H, SWITCH_GAP, TAIL_GAP = 36, 20, 10, 8
+local function switch_width(label, tail)
+  local w = SWITCH_W
+  if label then w = w + SWITCH_GAP + ImGui.CalcTextSize(ctx, label) end
+  if tail then w = w + TAIL_GAP + fixed_width(tail) end
+  return w
+end
+
+-- gibt (geändert, neuer Wert) zurück
+local function switch(id, value, label, tail)
+  local h, w = SWITCH_H, SWITCH_W
   local x, y = ImGui.GetCursorScreenPos(ctx)
-  local tw = label and select(1, ImGui.CalcTextSize(ctx, label)) or 0
-  local clicked = ImGui.InvisibleButton(ctx, id, w + (label and tw + 10 or 0), h)
+  local clicked = ImGui.InvisibleButton(ctx, id, switch_width(label, tail), h)
   if clicked then value = not value end
   local dl = ImGui.GetWindowDrawList(ctx)
   ImGui.DrawList_AddRectFilled(dl, x, y, x + w, y + h, value and C.accent or C.panel3, h / 2)
   ImGui.DrawList_AddCircleFilled(dl, value and (x + w - h / 2) or (x + h / 2), y + h / 2, h / 2 - 3, value and C.on_accent or C.dim)
-  if label then ImGui.DrawList_AddText(dl, x + w + 10, y + 2, C.text, label) end
+  if label then
+    ImGui.DrawList_AddText(dl, x + w + SWITCH_GAP, y + 2, C.text, label)
+    if tail then draw_fixed(dl, x + w + SWITCH_GAP + ImGui.CalcTextSize(ctx, label) + TAIL_GAP, y + 2, C.text, tail) end
+  end
   return clicked, value
 end
 
@@ -477,9 +520,9 @@ local function sync_card()
     header_row(x0, w)
 
     row_label("Timecode", x0)
-    local art_label = G.artnet.enabled and ("Art-Net  " .. an.text) or "Art-Net"
-    local live_w = 36 + 10 + ImGui.CalcTextSize(ctx, "Live")
-    local art_w = 36 + 10 + ImGui.CalcTextSize(ctx, art_label)
+    local art_tc = G.artnet.enabled and an.text or nil
+    local live_w = switch_width("Live")
+    local art_w = switch_width("Art-Net", art_tc)
     local sync_w, gap = 104, 18
     local right = live_w + art_w + sync_w + gap * 3
     local c1, no = pool_picker("tc", "tc", S.tc_no, math.max(120, w - LABEL_W - right))
@@ -492,7 +535,7 @@ local function sync_card()
     if c2 then song:set_live(live, reaper.time_precise()) end
     ImGui.SameLine(ctx, x0 + w - sync_w - gap - art_w)
     ImGui.SetCursorPosY(ctx, y + (fh - 20) / 2)
-    local ca, an_on = switch("artnet", G.artnet.enabled, art_label)
+    local ca, an_on = switch("artnet", G.artnet.enabled, "Art-Net", art_tc)
     if ca then G.artnet.enabled = an_on; edited = true end
     ImGui.SameLine(ctx, x0 + w - sync_w)
     ImGui.SetCursorPosY(ctx, y)
@@ -507,13 +550,26 @@ end
 
 local FADE_UNITS = { { "keep", "Unverändert" }, { "s", "Sekunden" }, { "b", "Beats" }, { "t", "Takte" } }
 
-local function num_text(n) return (string.format("%g", n):gsub("%.", ",")) end
+local num_text = core.num_text
 
 -- "1,00 s" oder "2b = 1,00 s"
 local function time_text(spec, sec)
   local s = string.format("%.2f s", sec):gsub("%.", ",")
   if spec.unit == "s" then return s end
-  return string.format("%s%s = %s", num_text(spec.n), spec.unit, s)
+  return core.spec_text(spec) .. " = " .. s
+end
+
+-- Schalter für die Fade-Fahnen (ma3ts.flags) am Ende der Fade-Zeile
+local function flags_switch()
+  ImGui.SameLine(ctx, 0, 22)
+  if not flags.available() then
+    ImGui.AlignTextToFramePadding(ctx); text_dim("Fahnen: braucht REAPER mit Ruler-Lanes")
+    return
+  end
+  ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + (ImGui.GetFrameHeight(ctx) - SWITCH_H) / 2)
+  local c, on = switch("mflags", S.main.flags, "Fahnen")
+  if c then S.main.flags = on; edited = true end
+  hint("Fade und Delay jedes Main-Cues als Regionen in der Ruler-Lane „" .. flags.LANE_NAME .. "“")
 end
 
 -- Standard-Fade der Main-Cues: Beats und Takte nach dem Tempo an der Stelle des Markers
@@ -524,6 +580,7 @@ local function fade_row()
   if S.main.fade_unit == "keep" then
     ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
     text_dim("nur Marker mit /f oder /d")
+    flags_switch()
     return
   end
   ImGui.SameLine(ctx)
@@ -535,6 +592,7 @@ local function fade_row()
     ui.buf.mfade = num_text(S.main.fade)
   end
   hint("Standard für jeden Main-Cue. Delay ist dann 0. Marker mit /f oder /d haben eigene Zeiten.")
+  flags_switch()
 end
 
 local function tab_main()
@@ -810,10 +868,20 @@ end
 -- Schleife
 ---------------------------------------------------------------------------
 
+-- Fahnen nach jeder neuen Analyse abgleichen (song.R ist dann eine neue Tabelle)
+local flags_for
+local function update_flags(proj)
+  if song.R == flags_for then return end
+  flags_for = song.R
+  local on = song.S.main.enabled and song.S.main.flags
+  flags.sync(proj, on and flags.plan(song.R.markers, song.R.time0) or nil)
+end
+
 local function frame()
   local now = reaper.time_precise()
   local proj, path = reaper.EnumProjects(-1)
   song:tick(now, proj, path, reaper.GetProjectStateChangeCount(0))
+  update_flags(proj)
   local G_ = song.G
   if net then net:set_target(G_.ip, G_.port); net:set_key(G_.key); net:poll() end
   local state = reaper.GetPlayState()
@@ -847,7 +915,10 @@ local function loop()
 end
 
 if MA3TS_TEST then
-  MA3TS_TEST.api = { song = song, net = net, artnet = an, frame = frame, set_tab = function(i) ui.tab = i end }
+  local function in_ui_font(f, ...) ImGui.PushFont(ctx, F.regular, 14); local r = f(...); ImGui.PopFont(ctx); return r end
+  MA3TS_TEST.api = { song = song, net = net, artnet = an, frame = frame, set_tab = function(i) ui.tab = i end,
+    switch_width = function(label, tail) return in_ui_font(switch_width, label, tail) end,
+    text_width = function(s) return in_ui_font(function() return (ImGui.CalcTextSize(ctx, s)) end) end }
   return
 end
 reaper.defer(loop)

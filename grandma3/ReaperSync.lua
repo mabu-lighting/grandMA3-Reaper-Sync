@@ -15,7 +15,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.3.3"
+local VERSION = "4.4.0"
 
 -- Einstellungen des Servers; in der Show gespeichert (Show-Variablen ReaperSync_*, siehe SETTINGS)
 local CFG = {

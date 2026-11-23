@@ -128,6 +128,15 @@ function M.time_spec(num, unit)
   return { n = n, unit = unit }
 end
 
+-- 2.6 → "2,6" (Komma wie bei der Eingabe)
+function M.num_text(n) return (string.format("%g", n):gsub("%.", ",")) end
+
+-- {n=2, unit="b"} → "2b", {n=1, unit="t"} → "1t", {n=2.6, unit="s"} → "2,6 s"
+function M.spec_text(spec)
+  if spec.unit == "s" then return M.num_text(spec.n) .. " s" end
+  return M.num_text(spec.n) .. spec.unit
+end
+
 -- Dauer in Sekunden: Beats und Takte nach dem Tempo an der Stelle (bpm = Schläge pro Minute in der Einheit
 -- der Taktart, per_bar = Schläge pro Takt)
 function M.seconds(spec, bpm, per_bar)
