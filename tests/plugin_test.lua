@@ -802,3 +802,84 @@ do
   MA.busy_sets = 0
 end
 
+
+---------------------------------------------------------------- Executors: Main auf 2xx (zwei hoch), Bumps ab 1xx
+do
+  local seq = reset()
+  local foreign = seq(99, "Fremd")
+  local function bump(no, key) return { seq = no, key = key, ev = { { 1, key, 1 }, { 2, key, 0 } } } end
+  local markers = { { id = "{A}", name = "Start", t = 0 } }
+  local doc = { tc = { no = 80, name = "T", offset = 0, duration = 20 },
+    main = { seq = 40, name = "Main", trigger = "Go+", markers = markers },
+    bumps = { bump(25, "Temp"), bump(41, "Flash"), bump(42, "Swop") }, exec = { page = 3, wing = 1 } }
+  local function at(no) return MA.exec(3, no) end
+  local function assigns() local n = 0 for _, c in ipairs(MA.cmds) do if c:match("^Assign Sequence") then n = n + 1 end end return n end
+
+  local r = P.apply(doc)
+  eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
+  check(MA.pages[3] ~= nil, "Page 3 angelegt")
+  eq(at(201) and at(201).props.Object, MA.seqs[40], "Main auf 3.201")
+  eq(at(201).props.Height, 2, "Main zwei hoch")
+  eq(at(101).props.Object, MA.seqs[25], "erster Bump auf 3.101")
+  eq(at(101).props.Key, "Temp", "Taste Temp wie in Reaper")
+  eq(at(102).props.Key, "Flash", "Taste Flash")
+  eq(at(103).props.Key, "Swap", "Swop heißt in MA Swap")
+  check(r.msg:find("Page 3: Main 201, 3 Bumps 101-103", 1, true), "Meldung nennt die Executors: " .. r.msg)
+  eq(#r.warnings, 0, "keine Hinweise: " .. table.concat(r.warnings, " / "))
+
+  check(at(301) ~= nil and at(301).props.Object == nil, "MA legt auf 3.301 einen leeren Executor an (wie gemessen)")
+  local n = assigns()
+  r = P.apply(doc)
+  eq(assigns(), n, "gleicher Stand: kein Assign")
+  eq(at(201).props.Height, 2, "zweiter Sync: Main bleibt zwei hoch (der leere Executor 3.301 gehört zu 3.201)")
+  eq(#r.warnings, 0, "zweiter Sync ohne Hinweise: " .. table.concat(r.warnings, " / "))
+
+  doc.bumps[1] = bump(25, "Flash")
+  P.apply(doc)
+  eq(at(101).props.Key, "Flash", "geänderter Trigger ändert die Taste")
+
+  -- fremd belegt: Bump übersprungen, Fremdes bleibt; die übrigen rücken nicht nach
+  MA.put_exec(3, 102, foreign)
+  table.remove(doc.bumps, 2)
+  doc.bumps[3] = bump(43, "Top")
+  r = P.apply(doc)
+  eq(at(102).props.Object, foreign, "fremder Executor bleibt")
+  eq(at(103).props.Object, MA.seqs[43], "nächster Bump auf seinem Platz")
+  check(r.warnings[1] and r.warnings[1]:find('Executor 3.102 ist belegt ("Fremd") - Bump', 1, true), "Hinweis auf belegten Executor: " .. tostring(r.warnings[1]))
+  check(r.msg:find("1 belegt", 1, true), "Meldung zählt belegte: " .. r.msg)
+
+  -- weniger Bumps: eigener Executor wird gelöst, die Sequenz bleibt; eigene Sequenz außerhalb des Bereichs bleibt
+  MA.put_exec(3, 401, MA.seqs[25])
+  doc.bumps = { bump(25, "Flash") }
+  r = P.apply(doc)
+  eq(at(103), nil, "nicht mehr gebrauchter eigener Executor gelöst")
+  check(MA.seqs[43] ~= nil, "Sequenz bleibt")
+  eq(at(102).props.Object, foreign, "fremder Executor bleibt beim Aufräumen")
+  eq(at(401).props.Object, MA.seqs[25], "eigene Sequenz auf 4xx (von Hand) bleibt")
+  check(r.msg:find("1 gelöst", 1, true), "Meldung zählt gelöste: " .. r.msg)
+
+  -- 3xx fremd: Main nur einfach hoch
+  MA.put_exec(3, 201, MA.seqs[40], { Height = 1 })
+  MA.put_exec(3, 301, foreign)
+  r = P.apply(doc)
+  eq(at(201).props.Height, 1, "3.301 belegt: Main bleibt einfach hoch")
+  check(table.concat(r.warnings, " "):find("Executor 3.301 ist belegt - Main nur einfach hoch", 1, true), "Hinweis zu 3.301")
+
+  -- fremder Executor, der zwei breit ist, belegt auch das Feld rechts daneben
+  MA.put_exec(3, 104, foreign, { Width = 2 })
+  doc.bumps = { bump(25, "Flash"), bump(41, "Temp"), bump(42, "Temp"), bump(43, "Temp"), bump(44, "Temp") }
+  r = P.apply(doc)
+  eq(at(105), nil, "3.105 liegt unter dem breiten fremden Executor: nichts zugewiesen")
+  check(table.concat(r.warnings, " "):find("Executor 3.105 ist belegt", 1, true), "Hinweis zu 3.105")
+
+  -- Wing 2: Main 216, Bumps ab 116; ohne exec ändert sich nichts an Executors
+  doc.exec = { page = 4, wing = 2 }
+  doc.bumps = { bump(25, "Flash") }
+  P.apply(doc)
+  eq(MA.exec(4, 216).props.Object, MA.seqs[40], "Wing 2: Main auf 4.216")
+  eq(MA.exec(4, 116).props.Object, MA.seqs[25], "Wing 2: Bump auf 4.116")
+  doc.exec = nil
+  n = assigns()
+  P.apply(doc)
+  eq(assigns(), n, "ohne Page: keine Executors")
+end

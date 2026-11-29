@@ -113,6 +113,7 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    - **Offset:** *Unverändert*, *Startzeit* (TC-Start aus Reaper: LTC-Item, Projekt-Offset oder manuelle Startzeit)
      oder *Eigener* (hh:mm:ss:ff). Weicht der Offset in MA vom TC-Start in Reaper ab, werden die Event-Zeiten passend
      verschoben. Die Sync-Meldung nennt den gesetzten Slot und Offset; ließ sich etwas nicht setzen, gibt es einen Hinweis.
+   - **Executors in MA:** *Page* (0 = aus) und *Wing* (1–6). Darunter steht, wohin Main und Bumps kommen.
 3. **Main** (Tab): Sequenz wählen (vorhanden oder neue Nummer) und Trigger Go+ oder Goto.
    **Fade** ist der Standard für jeden Main-Cue: *Unverändert* (MA behält seine Zeiten, nur Marker mit `/f` oder `/d`
    setzen Zeiten) oder ein Wert in *Sekunden*, *Beats* oder *Takte*; das Delay ist dann 0. Marker mit `/f` oder `/d`
@@ -192,6 +193,17 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   ID) werden nie automatisch geleert, weil sie zu jedem Projekt gehören können.
 - Gibt es für eine Sequenz einen eigenen Track und zusätzlich einen von Hand angelegten, wird nur der eigene befüllt.
 
+**Executors** (nur mit *Page* im Tab Timecode)
+- Die Main-Sequenz liegt auf Executor 201 der Page, zwei hoch (belegt auch 301). Die Bumps liegen ab 101 nebeneinander,
+  in der Reihenfolge ihrer Sequenznummern. Wing 2 beginnt bei 216/116, Wing 3 bei 231/131 usw. (15 Spalten je Wing).
+- Die Taste jedes Bumps bekommt seinen Trigger aus Reaper (Temp, Top, Flash, On, Off, Toggle, Go+, Goto; Swop heißt in
+  MA *Swap*). Gibt es die Page noch nicht, legt das Plugin sie an.
+- Belegt ein fremdes Objekt einen Platz (auch durch einen breiten oder hohen Executor daneben), bleibt es unverändert.
+  Der Bump fehlt dann, die anderen rücken nicht nach, und die Sync-Meldung nennt den Executor. Ist 301 belegt, bleibt
+  Main einfach hoch.
+- Executors dieses Projekts auf 201 und in der Reihe 1xx ab dem Wing, die nicht mehr gebraucht werden, löst das Plugin
+  (die Sequenz bleibt). Andere Executors, andere Pages und ein früherer Wing bleiben, wie sie sind.
+
 **Besitz und Namen**
 - Timecode, Sequenzen und Tracks tragen in der Notiz `[ReaperSync:<ID>|<Projekt>|<Name>|<Tag>]`. Eigener Notiztext
   bleibt daneben erhalten. Die Zeile nicht von Hand ändern, sie ist der Schutz.
@@ -228,7 +240,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (563 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (612 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
     Prüfung des Plugins)
   - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
@@ -263,6 +275,12 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Sequenzen benannt und getaggt, Live nach Marker-Änderung in 0,03 s, Name mit Punkt („Hit 1.5“) bleibt stabil, Goto ohne
   Cue-Eintrag sendet Cue 1, ungültiges Ziel wird nicht gesendet; mit Schlüssel verbunden, fremde Ziele abgelehnt.
   Gemessen: MA macht doppelte Namen mit „#2“ eindeutig (nie „ 2“); `Macros:Create` legt kein Macro an, daher „Store Macro“.
+- onPC 2.5.1.1 (Test-Show, Page 98/99) Executors gemessen: `Store Page` legt die Page an; `ObjectList("Page P.N")` ist
+  leer oder liefert den Executor; Object, Key, Width und Height lesen und setzen; Assign über einen belegten Executor
+  behält die Taste; `Delete Page P.N /NC` löst den Executor, die Sequenz bleibt; „Swop“ kennt MA als Taste nicht.
+  Height 2 wächst nach oben (201 → 301), auch über belegte Felder, und MA legt auf 301 einen leeren Executor an. Danach
+  das echte Plugin (apply) in onPC: Main 201 zwei hoch, Tasten Temp/Swap/Flash, fremder Executor bleibt, zweiter Sync
+  ohne Änderung, nicht mehr gebrauchter Executor gelöst.
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt

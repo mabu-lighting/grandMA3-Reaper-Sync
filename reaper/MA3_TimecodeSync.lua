@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.4.1
+-- @version 4.5.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -736,6 +736,26 @@ local ARTNET_RATES = { { "auto", "Auto" } }
 for _, r in ipairs(artnet.RATES) do ARTNET_RATES[#ARTNET_RATES + 1] = { r.id, r.label } end
 
 
+local WING_CHOICES = { "1", "2", "3", "4", "5", "6" }
+
+-- "Main → 3.201 (zwei hoch)  ·  Bumps → 3.101–3.105" nach protocol.exec_layout, wie das Plugin sie verteilt
+local function exec_preview()
+  local doc = R.doc
+  local n = 0
+  for _, b in ipairs(doc.bumps or {}) do if not (doc.main and b.seq == doc.main.seq) then n = n + 1 end end
+  local l = protocol.exec_layout(S.exec_wing, n)
+  local parts = {}
+  if doc.main then parts[#parts + 1] = string.format("Main → %d.%d (zwei hoch)", S.exec_page, l.main) end
+  local last
+  for _, no in ipairs(l.bumps) do if no then last = no end end
+  if last then
+    parts[#parts + 1] = last == l.bumps[1] and string.format("Bump → %d.%d", S.exec_page, last)
+      or string.format("Bumps → %d.%d–%d", S.exec_page, l.bumps[1], last)
+  end
+  if n > 0 and not l.bumps[n] then parts[#parts + 1] = "Reihe 1xx zu kurz für alle Bumps" end
+  return #parts > 0 and table.concat(parts, "  ·  ") or "Keine Main-Sequenz und keine Bumps"
+end
+
 local function tab_timecode()
   section("Timecode in MA", true)
   local x0 = ImGui.GetCursorPosX(ctx)
@@ -767,6 +787,23 @@ local function tab_timecode()
   else
     ImGui.AlignTextToFramePadding(ctx)
     text_dim(string.format("%s  aus %s", artnet.text(R.offset, artnet.rate_for(R.fps)), R.tc_src))
+  end
+
+  section("Executors in MA")
+  row_label("Page", x0)
+  ImGui.SetNextItemWidth(ctx, 110)
+  local c20, pg = ImGui.InputInt(ctx, "##ex_page", S.exec_page or 0, 1)
+  if c20 then S.exec_page = pg >= 1 and math.min(pg, protocol.MAX_PAGE) or nil; edited = true end
+  ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
+  text_dim(S.exec_page and "0 = aus" or "0 = aus: Executors in MA bleiben, wie sie sind")
+  if S.exec_page then
+    row_label("Wing", x0)
+    local c21, w = segmented("ex_wing", WING_CHOICES, tostring(S.exec_wing))
+    if c21 then S.exec_wing = tonumber(w); edited = true end
+    ImGui.SetCursorPosX(ctx, x0 + LABEL_W)
+    text_dim(exec_preview())
+    ImGui.SetCursorPosX(ctx, x0 + LABEL_W)
+    text_dim("Tasten der Bumps wie ihr Trigger. Fremd belegte Executors bleiben unverändert.")
   end
 
   section("Art-Net senden")

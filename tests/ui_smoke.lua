@@ -31,6 +31,7 @@ local STEPS = {
   [20] = function(song)
     local S = song.S
     S.main.seq, S.tc_no, S.tc_slot, S.tc_offset_mode, S.tc_mode = 11, 1, "selected", "custom", "manual"
+    S.exec_page, S.exec_wing = 3, 2
     S.bumps = { ["62"] = { seq = 12, trigger = "Goto", enabled = true }, ["64"] = { seq = 13, trigger = "Flash" } }
     song:changed(reaper.time_precise())
   end,
@@ -83,6 +84,13 @@ STEPS[117] = function()
     tostring(reaper.Undo_CanUndo2(0)))
   expect(names == FLAGS_ON, "Fahnen: erwartet %s", FLAGS_ON)
   expect(markers == 5, "Marker des Projekts: %d statt 5", markers)
+  -- Executors: Page und Wing aus den Song-Einstellungen, Taste je Bump = Trigger
+  local doc = api.song.R.doc
+  local keys = {}
+  for _, b in ipairs(doc.bumps) do keys[#keys + 1] = b.seq .. "=" .. tostring(b.key) end
+  L("Executors: Page %s, Wing %s, Bumps %s", tostring(doc.exec and doc.exec.page), tostring(doc.exec and doc.exec.wing), table.concat(keys, " "))
+  expect(doc.exec and doc.exec.page == 3 and doc.exec.wing == 2, "Executors nicht im Dokument")
+  expect(table.concat(keys, " ") == "12=Goto 13=Flash", "Tasten der Bumps: %s", table.concat(keys, " "))
 end
 STEPS[118] = function(song) song.S.main.flags = false; song:changed(reaper.time_precise()) end
 STEPS[121] = function()

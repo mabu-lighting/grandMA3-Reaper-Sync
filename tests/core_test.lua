@@ -99,6 +99,33 @@ do
   check(protocol.check_doc(doc) ~= nil, "Timecode-Nummer über dem Pool-Bereich abgelehnt")
 end
 
+---------------------------------------------------------------- Executors: Taste je Bump, Page und Wing, Aufteilung
+do
+  local protocol = require("ma3ts.protocol")
+  local bumps = core.build_bumps({ { pitch = 1, start = 1, stop = 2 }, { pitch = 2, start = 3, stop = 4 } },
+    { [1] = { seq = 31, trigger = "Temp" }, [2] = { seq = 30, trigger = "Swop" } })
+  local doc = core.make_doc({ project_id = "{P}", project_name = "O", tc_no = 2, main_seq = 40, exec_page = 3, exec_wing = 2 }, {}, bumps)
+  eq(doc.bumps[1].seq, 30, "Bumps nach Sequenz sortiert (= Reihenfolge auf den Executors)")
+  eq(doc.bumps[1].key, "Swop", "Taste = Trigger aus Reaper"); eq(doc.bumps[2].key, "Temp", "Taste je Bump")
+  eq(doc.exec.page, 3, "Page im Dokument"); eq(doc.exec.wing, 2, "Wing im Dokument")
+  eq(protocol.check_doc(doc), nil, "Dokument mit Executors angenommen")
+  eq(core.make_doc({ project_id = "{P}", tc_no = 2 }, nil, {}).exec, nil, "ohne Page keine Executors")
+  for _, bad in ipairs({ { page = 0, wing = 1 }, { page = 10000, wing = 1 }, { page = 1.5, wing = 1 }, { page = 1, wing = 7 }, { page = 1 } }) do
+    doc.exec = bad
+    check(protocol.check_doc(doc) ~= nil, string.format("Page %s / Wing %s abgelehnt", tostring(bad.page), tostring(bad.wing)))
+  end
+  doc.exec = nil
+  doc.bumps[1].key = "Blink"
+  check(protocol.check_doc(doc) ~= nil, "unbekannte Taste abgelehnt")
+
+  local l = protocol.exec_layout(1, 3)
+  eq(string.format("%d %d %d %d %d", l.main, l.main_top, l.bumps[1], l.bumps[2], l.bumps[3]), "201 301 101 102 103", "Wing 1")
+  l = protocol.exec_layout(2, 1)
+  eq(string.format("%d %d %d", l.main, l.main_top, l.bumps[1]), "216 316 116", "Wing 2 beginnt bei Spalte 16")
+  l = protocol.exec_layout(6, 16)
+  eq(l.main, 276, "Wing 6 beginnt bei Spalte 76"); eq(l.bumps[15], 190, "letzter Platz 190"); eq(l.bumps[16], false, "dahinter kein Platz")
+end
+
 ---------------------------------------------------------------- Steuerbefehle im Markernamen: Fade, Delay, Follow
 do
   local function pm(s)

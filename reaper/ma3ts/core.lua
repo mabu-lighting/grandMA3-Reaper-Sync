@@ -40,7 +40,8 @@ end
  mapping: [pitch] = { seq = n, trigger = "Top", cue = n?, enabled = bool, label = "Name"? }
  opts:    { time0 = Sekunde, die im Timecode 0 ist }
 
- Rückgabe: bumps = { {seq=, cue=?, name=?, events={ {t=, trigger=, on=bool}, ... }}, ... } (nach seq sortiert)
+ Rückgabe: bumps = { {seq=, cue=?, name=?, key=Trigger der ersten Note, events={ {t=, trigger=, on=bool}, ... }}, ... }
+ (nach seq sortiert)
 ]]
 function M.build_bumps(notes, mapping, opts)
   opts = opts or {}
@@ -53,7 +54,7 @@ function M.build_bumps(notes, mapping, opts)
       local trig = M.TRIGGER[m.trigger]
       local s = per_seq[m.seq]
       if not s then
-        s = { items = {}, cue = nil }
+        s = { items = {}, cue = nil, key = trig.name } -- key: Tastenfunktion des Executors (erste Note)
         per_seq[m.seq] = s
         order[#order + 1] = m.seq
       end
@@ -100,7 +101,7 @@ function M.build_bumps(notes, mapping, opts)
       if a.on ~= b.on then return not a.on end -- Release vor Press
       return a.trigger < b.trigger
     end)
-    bumps[#bumps + 1] = { seq = seq, cue = s.cue, name = s.name, events = events }
+    bumps[#bumps + 1] = { seq = seq, cue = s.cue, name = s.name, key = s.key, events = events }
   end
   return bumps
 end
@@ -208,9 +209,10 @@ end
    tc = { no=, name=, offset=sek, duration=sek, slot=protocol.SLOTS | nil, slot_offset=sek | nil },
    main = { seq=, name=, trigger=protocol.MAIN_TRIGGERS,
             markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
-   bumps = { {seq=, cue=?, name="Clap - Opening"|nil, note="Clap"|nil, ev={ {t, "Top", 1}, ... }}, ... },
+   bumps = { {seq=, cue=?, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1}, ... }}, ... },
    takeover = true | nil, force_names = true | nil,   -- setzt songs:sync für einen Sync
    drop_follow = { Marker-ID, ... } | nil,            -- ebenso: Follow-Cues dieser Marker (ohne "++") löschen
+   exec = { page=, wing=1..6 } | nil,                 -- Executors zuweisen (protocol.exec_layout); bumps[i].key = Taste
  }
  Timecode und Main heißen nach dem Projekt ("Opening", "Main - Opening").
 ]]
@@ -235,8 +237,9 @@ function M.make_doc(info, markers, bumps)
     for k, e in ipairs(b.events) do ev[k] = { e.t, e.trigger, e.on and 1 or 0 } end
     -- note: reiner Notenname, damit MA Sequenzen älterer Versionen (nur Notenname) erkennt
     local name = M.seq_name(b.name, info.project_name)
-    doc.bumps[i] = { seq = b.seq, cue = b.cue, name = name, note = b.name, ev = ev }
+    doc.bumps[i] = { seq = b.seq, cue = b.cue, name = name, note = b.name, key = b.key, ev = ev }
   end
+  if info.exec_page then doc.exec = { page = info.exec_page, wing = info.exec_wing or 1 } end
   return doc
 end
 

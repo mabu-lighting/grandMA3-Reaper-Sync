@@ -142,6 +142,7 @@ function M.analyze(S)
     tc_no = S.tc_no, offset = offset, duration = math.max(reaper.GetProjectLength(0) - time0, 1),
     tc_slot = (S.tc_slot and S.tc_slot ~= "keep") and S.tc_slot or nil, slot_offset = slot_offset,
     main_seq = main or nil, main_trigger = S.main.trigger,
+    exec_page = S.exec_page, exec_wing = S.exec_wing,
   }, main and markers or nil, bumps)
   return { pitches = pitches, markers = markers, time0 = time0, offset = offset, raw_offset = raw_offset, fps = fps,
     tc_src = src, doc = doc, sig = json.encode(doc) }

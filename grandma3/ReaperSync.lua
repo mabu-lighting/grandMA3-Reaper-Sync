@@ -15,7 +15,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.4.1"
+local VERSION = "4.5.0"
 
 -- Einstellungen des Servers; in der Show gespeichert (Show-Variablen ReaperSync_*, siehe SETTINGS)
 local CFG = {
@@ -76,6 +76,21 @@ M.SLOTS = { "internal", "selected" }
 for i = 1, 16 do M.SLOTS[#M.SLOTS + 1] = tostring(i) end
 M.SLOT = {}
 for _, s in ipairs(M.SLOTS) do M.SLOT[s] = true end
+
+-- Executors auf einer Page: Main auf 2xx, zwei hoch (belegt 3xx mit), Bumps ab 1xx in der Reihenfolge des Dokuments.
+-- Ein Wing hat 15 Spalten (Wing 1: 101/201, Wing 2: 116/216 ...), eine Reihe 90 (MA: 101-190).
+M.MAX_PAGE, M.WINGS, M.WING_COLUMNS, M.ROW_COLUMNS = 9999, 6, 15, 90
+
+-- {main=2xx, main_top=3xx, bumps={1xx | false, ...}}; false = kein Platz mehr in der Reihe
+function M.exec_layout(wing, n_bumps)
+  local col = (wing - 1) * M.WING_COLUMNS + 1
+  local bumps = {}
+  for i = 1, n_bumps do
+    local c = col + i - 1
+    bumps[i] = c <= M.ROW_COLUMNS and (100 + c) or false
+  end
+  return { main = 200 + col, main_top = 300 + col, bumps = bumps }
+end
 
 -- Transport-Befehle aus den MA-Macros an Reaper
 M.TRANSPORT = { "playpause", "forward", "back" }
@@ -308,6 +323,7 @@ end
 local function pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
 local function time_ok(t) return type(t) == "number" and t == t and t >= 0 and t <= 1e6 end
 local function list_ok(v, max) return v == nil or (type(v) == "table" and #v <= max) end
+local function int_in(v, lo, hi) return type(v) == "number" and v == math.floor(v) and v >= lo and v <= hi end
 
 function M.check_doc(doc)
   if type(doc) ~= "table" then return "Kein Sync-Dokument" end
@@ -337,10 +353,16 @@ function M.check_doc(doc)
   for _, id in ipairs(doc.drop_follow or {}) do
     if type(id) ~= "string" or id == "" then return "Follow-Cue zum Löschen ohne Marker-ID" end
   end
+  local ex = doc.exec
+  if ex ~= nil then
+    if type(ex) ~= "table" or not int_in(ex.page, 1, M.MAX_PAGE) then return "Ungültige Page " .. tostring(type(ex) == "table" and ex.page) end
+    if not int_in(ex.wing, 1, M.WINGS) then return "Ungültiger Wing " .. tostring(ex.wing) end
+  end
   if not list_ok(doc.bumps, 1000) then return "Zu viele Bumps" end
   for _, b in ipairs(doc.bumps or {}) do
     if not pool_no(b.seq) then return "Ungültige Bump-Sequenz " .. tostring(b.seq) end
     if b.cue ~= nil and (type(b.cue) ~= "number" or b.cue <= 0 or b.cue > M.MAX_POOL) then return "Ungültige Cue-Nummer" end
+    if b.key ~= nil and not M.TRIGGER[b.key] then return "Unbekannter Trigger " .. tostring(b.key) end
     if not list_ok(b.ev, 20000) then return "Zu viele Events" end
     for _, e in ipairs(b.ev or {}) do
       if type(e) ~= "table" or not time_ok(e[1]) then return "Ungültige Event-Zeit" end
@@ -1217,6 +1239,168 @@ local function plan_bump(b, ctx)
   return { track = ensure_track(ctx, seq, old), events = events, label = seq.name }
 end
 
+---------------------------------------------------------------------------
+-- Executors: Main und Bumps auf einer Page (Aufteilung: PROTOCOL.exec_layout)
+-- Gemessen in onPC 2.5.1.1 (Test-Show, Page 99): "Store Page P" legt die Page an. ObjectList("Page P.N") ist leer
+-- oder liefert den Executor; Page:Children() liefert nur vorhandene Executors (no = Nummer). Object, Key, Width und
+-- Height lassen sich lesen und mit Set setzen. Assign über einen belegten Executor ersetzt das Objekt und behält
+-- die Taste. "Delete Page P.N /NC" löst den Executor, die Sequenz bleibt. Height 2 auf 2xx belegt 3xx mit (nach
+-- oben), auch wenn dort schon etwas liegt: das prüft das Plugin selbst. Die Tastenfunktion "Swop" kennt MA nicht.
+---------------------------------------------------------------------------
+
+local KEY_FUNCTION = { Swop = "Swap" }
+
+local function same_value(a, b) return tostring(a) == tostring(b) or (tonumber(a) ~= nil and tonumber(a) == tonumber(b)) end
+
+local function addr_of(o)
+  if o == nil then return nil end
+  local ok, a = pcall(function() return o:Addr() end)
+  return ok and a or nil
+end
+
+local function exec_at(page_no, no)
+  local ok, list = pcall(ObjectList, string.format("Page %d.%d", page_no, no))
+  return ok and type(list) == "table" and list[1] or nil
+end
+
+local function exec_object(ex)
+  local o = get_prop(ex, "Object")
+  return (o ~= nil and type(o) ~= "string") and o or nil
+end
+
+-- [Executor-Nummer] = Executor für jedes Feld, das ein Executor belegt (Reihe = no // 100, Spalte = no % 100;
+-- Width nach rechts, Height nach oben). Gemessen in onPC 2.5.1.1: Ein vergrößerter Executor bekommt auf den
+-- überdeckten Feldern leere Executors ohne Objekt (201 mit Height 2: leerer Executor 301). Leere Executors zählen
+-- darum nur dort, wo kein Executor mit Objekt liegt.
+local function exec_cells(page)
+  local cells, empty = {}, {}
+  for _, ex in ipairs(page:Children() or {}) do
+    local no = math.tointeger(tonumber(ex.no))
+    if no and exec_object(ex) then
+      local w = math.max(1, math.tointeger(tonumber(get_prop(ex, "Width")) or 1) or 1)
+      local h = math.max(1, math.tointeger(tonumber(get_prop(ex, "Height")) or 1) or 1)
+      for dy = 0, h - 1 do for dx = 0, w - 1 do cells[no + dy * 100 + dx] = ex end end
+    elseif no then
+      empty[no] = ex
+    end
+  end
+  for no, ex in pairs(empty) do cells[no] = cells[no] or ex end
+  return cells
+end
+
+-- nil = frei; "ours" = Executor mit einer Sequenz dieses Projekts; "foreign" = alles andere (auch ein Executor ohne Objekt)
+local function cell_owner(ex, project)
+  if not ex then return nil end
+  local o = exec_object(ex)
+  local ow = o and owner_of(o)
+  if ow and ow.id == project.id then return "ours" end
+  return "foreign"
+end
+
+local function set_exec(ex, key, value, where, rep)
+  local ok, err
+  for attempt = 0, 3 do
+    if attempt > 0 then settle(0.1 * attempt) end -- im Netzwerk kann MA den Besitz kurz verweigern (wie bei Cue-Zielen)
+    ok, err = pcall(function() ex:Set(key, value) end)
+    if same_value(get_prop(ex, key), value) then return true end
+  end
+  rep.warn(string.format("Executor %s: %s %s ließ sich nicht setzen (MA meldet %s%s)", where, key, tostring(value),
+    tostring(get_prop(ex, key)), ok and "" or (", " .. tostring(err))))
+  return false
+end
+
+local function place_sequence(page_no, no, seq, rep)
+  local ex = exec_at(page_no, no)
+  if ex and addr_of(exec_object(ex)) == addr_of(seq) then return ex end
+  pcall(Cmd, string.format("Assign Sequence %d At Page %d.%d", seq.no, page_no, no))
+  ex = exec_at(page_no, no)
+  if ex and addr_of(exec_object(ex)) == addr_of(seq) then return ex end
+  rep.warn(string.format("Sequenz %d ließ sich nicht auf Executor %d.%d legen", seq.no, page_no, no))
+  return nil
+end
+
+-- Legt Main und Bumps auf die Page. Fremde Executors bleiben unangetastet (Hinweis). Executors dieses Projekts,
+-- die im verwalteten Bereich (Main-Feld, 1xx ab dem Wing) nicht mehr gebraucht werden, werden gelöst.
+-- Rückgabe: {page=, main=no|nil, bumps=n, first=, last=, skipped=n, released=n} oder nil
+local function assign_executors(doc, ctx)
+  local cfg, rep, project = doc.exec, ctx.rep, doc.project
+  local page_no = cfg.page
+  local pages, seqs = DataPool().Pages, DataPool().Sequences
+  if not pages[page_no] then pcall(Cmd, string.format("Store Page %d", page_no)) end
+  local page = pages[page_no]
+  if not page then rep.warn(string.format("Page %d ließ sich nicht anlegen", page_no)); return nil end
+
+  local main_seq = doc.main and seqs[doc.main.seq]
+  local bumps = {}
+  for _, b in ipairs(doc.bumps or {}) do
+    local s = seqs[b.seq]
+    if s and s ~= main_seq then bumps[#bumps + 1] = { seq = s, key = b.key and (KEY_FUNCTION[b.key] or b.key) } end
+  end
+  local layout = PROTOCOL.exec_layout(cfg.wing, #bumps)
+  local cells = exec_cells(page)
+  local done = { page = page_no, bumps = 0, skipped = 0, released = 0 }
+  local wanted = {}
+  local function blocked(no, what)
+    if cell_owner(cells[no], project) ~= "foreign" then return false end
+    local name = tostring(cells[no].name or "")
+    rep.warn(string.format("Executor %d.%d ist belegt%s - %s nicht zugewiesen", page_no, no,
+      name ~= "" and (' ("' .. name .. '")') or "", what))
+    done.skipped = done.skipped + 1
+    return true
+  end
+
+  if main_seq and not blocked(layout.main, "Main") then
+    local ex = place_sequence(page_no, layout.main, main_seq, rep)
+    if ex then
+      wanted[layout.main], done.main = true, layout.main
+      local height = 2
+      if cell_owner(cells[layout.main_top], project) == "foreign" then
+        height = 1
+        rep.warn(string.format("Executor %d.%d ist belegt - Main nur einfach hoch", page_no, layout.main_top))
+      end
+      if not same_value(get_prop(ex, "Height"), height) then set_exec(ex, "Height", height, page_no .. "." .. layout.main, rep) end
+    end
+  end
+  for i, b in ipairs(bumps) do
+    local no = layout.bumps[i]
+    if not no then
+      rep.warn(string.format('Kein Executor mehr frei in der Reihe 1xx - Bump "%s" nicht zugewiesen', tostring(b.seq.name)))
+      done.skipped = done.skipped + 1
+    elseif not blocked(no, string.format('Bump "%s"', tostring(b.seq.name))) then
+      local ex = place_sequence(page_no, no, b.seq, rep)
+      if ex then
+        wanted[no] = true
+        done.bumps, done.first, done.last = done.bumps + 1, done.first or no, no
+        if b.key and not same_value(get_prop(ex, "Key"), b.key) then set_exec(ex, "Key", b.key, page_no .. "." .. no, rep) end
+      end
+    end
+  end
+
+  local first_col = (cfg.wing - 1) * PROTOCOL.WING_COLUMNS + 1
+  local release = {}
+  for _, ex in ipairs(page:Children() or {}) do
+    local no = math.tointeger(tonumber(ex.no))
+    local managed = no and ((no // 100 == 1 and no % 100 >= first_col) or no == layout.main)
+    if managed and not wanted[no] and cell_owner(ex, project) == "ours" then release[#release + 1] = no end
+  end
+  for _, no in ipairs(release) do
+    pcall(Cmd, string.format("Delete Page %d.%d /NC", page_no, no))
+    done.released = done.released + 1
+  end
+  return done
+end
+
+local function exec_text(d)
+  local parts = {}
+  if d.main then parts[#parts + 1] = "Main " .. d.main end
+  if d.bumps > 0 then
+    parts[#parts + 1] = d.bumps == 1 and ("1 Bump auf " .. d.first) or string.format("%d Bumps %d-%d", d.bumps, d.first, d.last)
+  end
+  if d.released > 0 then parts[#parts + 1] = d.released .. " gelöst" end
+  if d.skipped > 0 then parts[#parts + 1] = d.skipped .. " belegt" end
+  return string.format("Page %d: %s", d.page, #parts > 0 and table.concat(parts, ", ") or "nichts zugewiesen")
+end
+
 local function apply(doc)
   local bad = PROTOCOL.check_doc(doc)
   if bad then return { ok = false, msg = bad } end
@@ -1255,6 +1439,7 @@ local function apply(doc)
   end
 
   write_jobs(ctx, jobs)
+  local execs = doc.exec and assign_executors(doc, ctx)
 
   -- der Track selbst bleibt stehen
   local emptied = 0
@@ -1281,6 +1466,7 @@ local function apply(doc)
     result.msg = result.msg .. string.format('; Tag "%s" an %d Sequenz%s', ctx.tag, rep.tagged, rep.tagged == 1 and "" or "en")
   end
   if tcd.slot or tcd.slot_offset then result.msg = result.msg .. string.format("; %s, Offset %s", slot, offset) end
+  if execs then result.stats.exec = execs; result.msg = result.msg .. "; " .. exec_text(execs) end
   return result
 end
 

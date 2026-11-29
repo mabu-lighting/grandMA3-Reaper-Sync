@@ -28,6 +28,19 @@ local function obj(class, name, parent)
       local prev = idx and self.parent.kids[idx - 1]
       if prev and prev.no and prev.no >= n and idx == #self.parent.kids then n = (prev.no // 1000 + 1) * 1000 end
       self.no = n
+    elseif self.class == "Executor" and k == "Key" and not MA.KEYS[v] then
+      -- wie MA (onPC 2.5.1.1): eine unbekannte Tastenfunktion ("Swop") lässt die Taste unverändert
+    elseif self.class == "Executor" and k == "Height" then
+      -- wie MA (onPC 2.5.1.1): die überdeckten Felder darüber bekommen leere Executors ohne Objekt
+      self.props.Height = v
+      local kids = self.parent.kids
+      for i = #kids, 1, -1 do if kids[i].proxy_of == self then table.remove(kids, i) end end
+      for dy = 1, (tonumber(v) or 1) - 1 do
+        local p = obj("Executor", "", self.parent); p.no, p.proxy_of = self.no + dy * 100, self
+        p.props = { Key = "", Width = 1, Height = 1 }
+        kids[#kids + 1] = p
+      end
+      table.sort(kids, function(a, b) return a.no < b.no end)
     elseif k == "CueDestination" and MA.busy_sets > 0 then
       -- wie MA auf der Konsole im Netzwerk (beobachtet): Besitz noch nicht da, Set scheitert mit Fehler
       MA.busy_sets = MA.busy_sets - 1
@@ -95,6 +108,7 @@ local function reset()
   MA.seqpool = obj("Sequences", "Sequences", MA.dp)
   MA.seqs, MA.cmds, MA.imports, MA.tags, MA.lost_fills, MA.busy_sets, MA.locked_cues, MA.locked_times = {}, {}, 0, {}, 0, 0, false, false
   MA.store_prefs = { AutoStop = "No", SwitchOff = "Keep Playbacks" }
+  MA.pages = {}
   -- Timecode-Pool: Index nach Nummer, Children() wie in MA
   MA.tcs = setmetatable({}, { __index = { Children = function(self)
     local t = {} for _, v in pairs(self) do t[#t + 1] = v end return t
@@ -129,7 +143,29 @@ _G.Printf, _G.ErrPrintf = function() end, function() end
 _G.GetPath = function() return tmp end
 _G.GetPathSeparator = function() return "/" end
 _G.Version = function() return "2.5.1.0" end
-_G.DataPool = function() return { Sequences = MA.pool, Timecodes = MA.tcs, Macros = MA.macropool } end
+_G.DataPool = function() return { Sequences = MA.pool, Timecodes = MA.tcs, Macros = MA.macropool, Pages = MA.pages } end
+MA.KEYS = { Top = true, ["Go+"] = true, Goto = true, Temp = true, Flash = true, Swap = true, On = true, Off = true, Toggle = true }
+
+-- Executors wie in onPC 2.5.1.1 gemessen: Page:Children() nur vorhandene, no = Executor-Nummer, Name = Objektname
+function MA.exec(page_no, no) for _, e in ipairs(MA.pages[page_no] and MA.pages[page_no].kids or {}) do if e.no == no then return e end end end
+function MA.put_exec(page_no, no, object, props)
+  local page = MA.pages[page_no]
+  local e = MA.exec(page_no, no)
+  if not e then
+    e = obj("Executor", object.name, page); e.no = no
+    e.props = { Key = "Go+", Fader = "Master", Width = 1, Height = 1 }
+    page.kids[#page.kids + 1] = e
+    table.sort(page.kids, function(a, b) return a.no < b.no end)
+  end
+  e.props.Object, e.name, e.proxy_of = object, object.name, nil -- Assign über einen belegten Executor behält die Taste
+  for k, v in pairs(props or {}) do e.props[k] = v end
+  return e
+end
+_G.ObjectList = function(addr)
+  local p, n = addr:match("^Page (%d+)%.(%d+)$")
+  local e = p and MA.exec(tonumber(p), tonumber(n))
+  return e and { e } or {}
+end
 -- wie MA beim Benennen (in onPC gemessen): diese Zeichen fallen still weg
 local function ma_strip(s) return (s:gsub("[%.;%*,\\|{}&%$%?~]", "")) end
 MA.tags = {}
@@ -150,6 +186,15 @@ _G.Cmd = function(c)
     for _, nm in ipairs(list) do if nm ~= atag then out[#out + 1] = nm .. ":0" end end
     if off == "" and known then out[#out + 1] = atag .. ":0" end
     q.props.Tags = table.concat(out, ",")
+  end
+  local pg = c:match("^Store Page (%d+)$")
+  if pg and not MA.pages[tonumber(pg)] then local p = obj("Page", "Page " .. pg); p.no = tonumber(pg); MA.pages[p.no] = p end
+  local asq, ap, an = c:match("^Assign Sequence (%d+) At Page (%d+)%.(%d+)$")
+  if asq and MA.pages[tonumber(ap)] and MA.seqs[tonumber(asq)] then MA.put_exec(tonumber(ap), tonumber(an), MA.seqs[tonumber(asq)]) end
+  local dp_, dn = c:match("^Delete Page (%d+)%.(%d+) /NC$")
+  if dp_ and MA.pages[tonumber(dp_)] then
+    local kids = MA.pages[tonumber(dp_)].kids
+    for i = #kids, 1, -1 do if kids[i].no == tonumber(dn) then table.remove(kids, i) end end
   end
   local n = c:match("^Store Timecode (%d+)")
   if n then -- wie MA: Store übernimmt die Store Preferences des Users (Preferences and Timing → Timecodes)

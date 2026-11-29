@@ -39,6 +39,21 @@ for i = 1, 16 do M.SLOTS[#M.SLOTS + 1] = tostring(i) end
 M.SLOT = {}
 for _, s in ipairs(M.SLOTS) do M.SLOT[s] = true end
 
+-- Executors auf einer Page: Main auf 2xx, zwei hoch (belegt 3xx mit), Bumps ab 1xx in der Reihenfolge des Dokuments.
+-- Ein Wing hat 15 Spalten (Wing 1: 101/201, Wing 2: 116/216 ...), eine Reihe 90 (MA: 101-190).
+M.MAX_PAGE, M.WINGS, M.WING_COLUMNS, M.ROW_COLUMNS = 9999, 6, 15, 90
+
+-- {main=2xx, main_top=3xx, bumps={1xx | false, ...}}; false = kein Platz mehr in der Reihe
+function M.exec_layout(wing, n_bumps)
+  local col = (wing - 1) * M.WING_COLUMNS + 1
+  local bumps = {}
+  for i = 1, n_bumps do
+    local c = col + i - 1
+    bumps[i] = c <= M.ROW_COLUMNS and (100 + c) or false
+  end
+  return { main = 200 + col, main_top = 300 + col, bumps = bumps }
+end
+
 -- Transport-Befehle aus den MA-Macros an Reaper
 M.TRANSPORT = { "playpause", "forward", "back" }
 
@@ -270,6 +285,7 @@ end
 local function pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
 local function time_ok(t) return type(t) == "number" and t == t and t >= 0 and t <= 1e6 end
 local function list_ok(v, max) return v == nil or (type(v) == "table" and #v <= max) end
+local function int_in(v, lo, hi) return type(v) == "number" and v == math.floor(v) and v >= lo and v <= hi end
 
 function M.check_doc(doc)
   if type(doc) ~= "table" then return "Kein Sync-Dokument" end
@@ -299,10 +315,16 @@ function M.check_doc(doc)
   for _, id in ipairs(doc.drop_follow or {}) do
     if type(id) ~= "string" or id == "" then return "Follow-Cue zum Löschen ohne Marker-ID" end
   end
+  local ex = doc.exec
+  if ex ~= nil then
+    if type(ex) ~= "table" or not int_in(ex.page, 1, M.MAX_PAGE) then return "Ungültige Page " .. tostring(type(ex) == "table" and ex.page) end
+    if not int_in(ex.wing, 1, M.WINGS) then return "Ungültiger Wing " .. tostring(ex.wing) end
+  end
   if not list_ok(doc.bumps, 1000) then return "Zu viele Bumps" end
   for _, b in ipairs(doc.bumps or {}) do
     if not pool_no(b.seq) then return "Ungültige Bump-Sequenz " .. tostring(b.seq) end
     if b.cue ~= nil and (type(b.cue) ~= "number" or b.cue <= 0 or b.cue > M.MAX_POOL) then return "Ungültige Cue-Nummer" end
+    if b.key ~= nil and not M.TRIGGER[b.key] then return "Unbekannter Trigger " .. tostring(b.key) end
     if not list_ok(b.ev, 20000) then return "Zu viele Events" end
     for _, e in ipairs(b.ev or {}) do
       if type(e) ~= "table" or not time_ok(e[1]) then return "Ungültige Event-Zeit" end
