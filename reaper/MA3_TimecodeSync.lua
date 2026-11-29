@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.4.0
+-- @version 4.4.1
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -645,7 +645,7 @@ local function tab_main()
     end
     ImGui.EndTable(ctx)
   end
-  ImGui.TextColored(ctx, C.faint, "Marker \"Name ++ /f=2b /d=1t\": Follow-Cue, Fade 2 Beats, Delay 1 Takt  ·  /f=2,6 = 2,6 s")
+  ImGui.TextColored(ctx, C.faint, "Marker \"Name /f2b /d1t ++\": Fade 2 Beats, Delay 1 Takt, Follow-Cue  ·  /f2,6 = 2,6 s")
 end
 
 local function trigger_combo(id, current)

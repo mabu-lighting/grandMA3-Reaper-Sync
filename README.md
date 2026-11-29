@@ -19,10 +19,12 @@ Timecode-Workflow zwischen Reaper und grandMA3:
   ist 11.1 belegt 11.01, dann 11.001 – immer vor dem nächsten Cue). Verliert der Marker das „++“, bleibt der
   Follow-Cue in MA stehen, und Reaper fragt nach: *Löschen* löscht ihn in MA, *Behalten* lässt ihn stehen
   (bis der Marker wieder „++“ bekommt und erneut verliert).
-- **Cue-Zeiten:** Steuerbefehle im Markernamen, Reihenfolge beliebig: `/f=` Cue Fade, `/d=` Cue Delay, `++` Follow-Cue.
-  Einheit `b` = Beats, `t` = Takte, `s` oder keine = Sekunden (Komma oder Punkt). Beispiel: „Chorus /f=2b /d=2b ++“ ergibt
-  Cue „Chorus“ mit Fade 2 Beats, Delay 2 Beats und Follow-Cue; „/f=2,6“ sind 2,6 Sekunden. Beats und Takte rechnet
-  Reaper mit Tempo und Taktart an der Stelle des Markers in Sekunden um (6/8: ein Beat ist eine Achtel).
+- **Cue-Zeiten:** Steuerbefehle im Markernamen, Reihenfolge beliebig: `/f` Cue Fade, `/d` Cue Delay, `++` Follow-Cue.
+  Einheit `b` = Beats, `t` = Takte, `s` oder keine = Sekunden (Komma oder Punkt). Beispiel: „more /f3t /d2b ++“ ergibt
+  Cue „more“ mit Fade 3 Takte, Delay 2 Beats und Follow-Cue; „/f2,6“ sind 2,6 Sekunden. Jeder Befehl ist ein eigenes
+  Wort (davor ein Leerzeichen oder der Anfang des Namens). Die ältere Schreibweise mit `=` („/f=3t“) gilt weiter.
+  Beats und Takte rechnet Reaper mit Tempo und Taktart an der Stelle des Markers in Sekunden um (6/8: ein Beat ist eine
+  Achtel).
 - **Art-Net-Timecode:** Reaper sendet beim Abspielen Art-Net-Timecode (OpTimeCode) und – optional – im Stopp jede
   Cursor-Position, sodass MA beim Springen in der Timeline mitgeht.
 - **Pro Song-Projekt:** Timecode, Main-Sequenz, Bumps, Live und Bildrate werden im jeweiligen Reaper-Projekt gespeichert;
@@ -226,7 +228,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (555 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (563 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
     Prüfung des Plugins)
   - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender

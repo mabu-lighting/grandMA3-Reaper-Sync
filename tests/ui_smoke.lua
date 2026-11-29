@@ -17,7 +17,7 @@ for i, p in ipairs({ 60, 62, 64 }) do
     reaper.MIDI_GetPPQPosFromProjTime(take, i + 0.5), 0, p, 100, true)
 end
 reaper.MIDI_Sort(take)
-for i, n in ipairs({ "Start", "Intro", "Hit++", "Drop /f=2b /d=1t ++", "Ende /f=2,6" }) do reaper.AddProjectMarker(0, false, i * 4, 0, n, -1) end
+for i, n in ipairs({ "Start", "Intro", "Hit++", "Drop /f2b /d1t ++", "Ende /f=2,6" }) do reaper.AddProjectMarker(0, false, i * 4, 0, n, -1) end
 
 MA3TS_TEST = {}
 local ok, e = pcall(dofile, repo .. "/reaper/MA3_TimecodeSync.lua")

@@ -114,6 +114,15 @@ do
   eq(pm("Drop /f=2x"), "Drop /f=2x|false|-|-", "unbekannte Einheit bleibt im Namen")
   eq(pm("Drop /f=1,2,3"), "Drop /f=1,2,3|false|-|-", "unlesbare Zahl bleibt im Namen")
   eq(pm("Drop /x=2"), "Drop /x=2|false|-|-", "unbekannter Befehl bleibt im Namen")
+  -- ohne "=" (ab 4.4.1)
+  eq(pm("more /f3t /d2b"), "more|false|3t|2b", "Beispiel ohne =: Fade 3 Takte, Delay 2 Beats")
+  eq(pm("more /d2b ++ /f3t"), "more|true|3t|2b", "ohne =: Reihenfolge egal, Follow")
+  eq(pm("/d1t Chorus /f2,6"), "Chorus|false|2.6s|1t", "ohne =: Komma, Befehl vorne")
+  eq(pm("Hit /f3t++"), "Hit|true|3t|-", "ohne =: ++ direkt am Befehl")
+  eq(pm("Mix /f=2b /d1t"), "Mix|false|2b|1t", "mit und ohne = gemischt")
+  eq(pm("Drop /f2x"), "Drop /f2x|false|-|-", "ohne =: unbekannte Einheit bleibt im Namen")
+  eq(pm("AC/DC 1/F2"), "AC/DC 1/F2|false|-|-", "nur am Wortanfang: / mitten im Wort ist kein Befehl")
+  eq(pm("Intro /f"), "Intro /f|false|-|-", "ohne Zahl kein Befehl")
   eq(pm("Intro"), "Intro|false|-|-", "ohne Befehle unverändert")
 
   -- Tempo je Stelle: bis 10 s 120 BPM 4/4, danach 90 BPM 3/4

@@ -145,16 +145,16 @@ function M.seconds(spec, bpm, per_bar)
   return round_ms(beats * 60 / bpm)
 end
 
--- Steuerbefehle im Markernamen, Reihenfolge beliebig: "/f=2b" Cue-Fade, "/d=2,6" Cue-Delay, "++" am Ende
--- = Follow-Cue. "Chorus /f=2b /d=2b ++" → "Chorus", follow, {f={n=2,unit="b"}, d=...}.
--- Unlesbare Befehle bleiben im Namen stehen, damit sie in MA auffallen.
+-- Steuerbefehle im Markernamen, Reihenfolge beliebig, jeder als eigenes Wort: "/f3t" Cue-Fade, "/d2,6" Cue-Delay,
+-- "=" erlaubt ("/f=3t"), "++" am Ende = Follow-Cue. "more /f3t /d2b ++" → "more", follow, {f={n=3,unit="t"}, d=...}.
+-- Nur am Wortanfang: "AC/DC 1/F2" bleibt ein Name. Unlesbare Befehle bleiben im Namen stehen, damit sie in MA auffallen.
 function M.parse_marker(name)
   local times = {}
-  name = M.clean(name):gsub("/([fdFD])=([%d%.,]+)(%a*)", function(k, num, unit)
+  name = (" " .. M.clean(name)):gsub("(%s)/([fdFD])=?([%d%.,]+)(%a*)", function(space, k, num, unit)
     local spec = M.time_spec(num, unit)
     if not spec then return nil end
     times[k:lower()] = spec
-    return ""
+    return space
   end)
   name = M.clean(name)
   local base = name:match("^(.-)%s*%+%+$")
