@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.6.1
+-- @version 4.7.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -25,6 +25,7 @@ local settings = require("ma3ts.settings")
 local project = require("ma3ts.project")
 local songs = require("ma3ts.songs")
 local flags = require("ma3ts.flags")
+local autostart = require("ma3ts.autostart")
 
 if not reaper.ImGui_CreateContext then
   reaper.MB("Dieses Skript braucht die Erweiterung ReaImGui (über ReaPack installieren).", "MA3 Timecode Sync", 0)
@@ -297,6 +298,13 @@ end
 local S, R, G
 local edited = false
 local ui = { tab = 1, show_warn = false, gen = -1, buf = {}, cell = {} }
+
+-- Aktion dieses Scripts ("_RS…") für den Autostart; nil, wenn es nicht über die Aktionsliste läuft
+local ACTION = (function()
+  local _, _, section, cmd = reaper.get_action_context()
+  return autostart.action_of(section, cmd, reaper.ReverseNamedCommandLookup)
+end)()
+ui.autostart = autostart.enabled(ACTION)
 
 -- Text-Eingabe, die erst beim Verlassen des Felds übernommen wird. Puffer in ui.buf,
 -- bei einem Projektwechsel alle neu befüllt. Gibt (übernehmen?, Text) zurück.
@@ -657,6 +665,30 @@ local function time_cell(m, tk, ma_now, ma_drift)
   if ma_drift then hint("In MA geändert. Reaper: " .. (sec and sec_text(sec) or "–")) end
 end
 
+-- Name eines Markers als Eingabefeld ohne Rahmen (sieht aus wie Text, Rahmen beim Darüberfahren). Eine Änderung
+-- benennt den Marker um; Befehle (/f, /d) und "++" bleiben. Ein leerer Name wird nicht übernommen.
+local function name_cell(m)
+  local follow = "+ Follow"
+  local follow_w = m.follow and (ImGui.CalcTextSize(ctx, follow) + 8) or 0
+  local id = "n" .. m.id
+  ImGui.SetNextItemWidth(ctx, math.max(60, ImGui.GetContentRegionAvail(ctx) - follow_w))
+  ImGui.PushStyleColor(ctx, ImGui.Col_FrameBg, 0)
+  local _, txt = ImGui.InputText(ctx, "##name", ui.cell[id] or m.name)
+  ImGui.PopStyleColor(ctx)
+  local done = ImGui.IsItemDeactivatedAfterEdit(ctx)
+  ui.cell[id] = ImGui.IsItemActive(ctx) and txt or nil
+  hint("Klicken zum Umbenennen. Befehle wie /f2b und ++ bleiben im Marker.")
+  if done then
+    local new = core.clean(txt)
+    if new ~= "" and new ~= m.name then song:set_name(m.id, new); edited = true end
+  end
+  if m.follow then
+    ImGui.SameLine(ctx, 0, 8)
+    ImGui.AlignTextToFramePadding(ctx)
+    ImGui.TextColored(ctx, C.accent, follow)
+  end
+end
+
 local function tab_main()
   ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + 4)
   local c1, en = switch("main_en", S.main.enabled, "Aktiv")
@@ -698,11 +730,7 @@ local function tab_main()
       ImGui.PushID(ctx, m.id)
       ImGui.TableNextRow(ctx)
       ImGui.TableNextColumn(ctx); ImGui.AlignTextToFramePadding(ctx); text_dim(artnet.text(m.t + R.offset, rate))
-      ImGui.TableNextColumn(ctx); ImGui.AlignTextToFramePadding(ctx); ImGui.Text(ctx, m.name)
-      if m.follow then
-        ImGui.SameLine(ctx)
-        ImGui.TextColored(ctx, C.accent, "+ Follow")
-      end
+      ImGui.TableNextColumn(ctx); name_cell(m)
       if ma then -- der Wert aus MA steht orange in der Zeit-Spalte
         ImGui.PushStyleColor(ctx, ImGui.Col_Text, C.warn)
         if ImGui.SmallButton(ctx, "Übernehmen") then song:adopt({ m.id }); edited = true end
@@ -957,6 +985,21 @@ local function tab_settings()
   ImGui.SetCursorPosX(ctx, x1)
   if ImGui.Button(ctx, "Alle Namen neu setzen") then song:sync({ force_names = true }) end
   hint("Benennt Timecode und Sequenzen dieses Projekts nach dem Schema \"Name - Projekt\", auch von Hand vergebene Namen.")
+
+  section("REAPER")
+  if not ACTION then
+    text_dim("Fenster beim Start wieder öffnen: Script über die Aktionsliste starten")
+    return
+  end
+  local c7, v7 = switch("autostart", ui.autostart, "Beim Start von REAPER wieder öffnen")
+  if c7 then
+    local ok, err = autostart.set(ACTION, v7)
+    ui.autostart = autostart.enabled(ACTION)
+    ui.autostart_err = not ok and tostring(err) or nil
+  end
+  hint("War das Fenster beim Beenden von REAPER offen, öffnet es sich beim nächsten Start wieder. Dafür steht oben in "
+    .. "Scripts/__startup.lua ein eigener Abschnitt; andere Zeilen der Datei bleiben. Position und Größe merkt sich ReaImGui.")
+  if ui.autostart_err then ImGui.TextColored(ctx, C.red, "__startup.lua: " .. ui.autostart_err) end
 end
 
 local function tab_button(i, label, count)
@@ -1041,14 +1084,21 @@ end
 
 local function loop()
   -- beim Schließen nichts speichern: jede Änderung wurde schon im richtigen Projekt gespeichert
-  if frame() then reaper.defer(loop) else if net then net:close() end; an:close() end
+  if frame() then
+    reaper.defer(loop)
+  else
+    autostart.mark_open(false) -- vom Benutzer geschlossen: beim nächsten Start von REAPER nicht öffnen
+    if net then net:close() end
+    an:close()
+  end
 end
 
 if MA3TS_TEST then
   local function in_ui_font(f, ...) ImGui.PushFont(ctx, F.regular, 14); local r = f(...); ImGui.PopFont(ctx); return r end
-  MA3TS_TEST.api = { song = song, net = net, artnet = an, frame = frame, set_tab = function(i) ui.tab = i end,
+  MA3TS_TEST.api = { song = song, net = net, artnet = an, frame = frame, set_tab = function(i) ui.tab = i end, ui = ui,
     switch_width = function(label, tail) return in_ui_font(switch_width, label, tail) end,
     text_width = function(s) return in_ui_font(function() return (ImGui.CalcTextSize(ctx, s)) end) end }
   return
 end
+autostart.mark_open(true)
 reaper.defer(loop)

@@ -178,6 +178,20 @@ function M.command_text(k, spec)
   return "/" .. k .. M.num_text(spec.n) .. (spec.unit == "s" and "" or spec.unit)
 end
 
+-- Markername mit neuem Namen: lesbare Befehle (/f, /d, so wie sie geschrieben sind) und "++" bleiben, der übrige
+-- Text wird name. Unlesbare Befehle gehören zum angezeigten Namen und werden mit ihm ersetzt.
+function M.marker_with_name(raw, name)
+  raw = tostring(raw or "")
+  local parts = { M.clean(name) }
+  for _, token in (" " .. raw):gmatch("(%s)(/[fdFD]=?[%d%.,]+%a*)") do
+    local num, unit = token:match("^/[fdFD]=?([%d%.,]+)(%a*)$")
+    if M.time_spec(num, unit) then parts[#parts + 1] = token end
+  end
+  local _, follow = M.parse_marker(raw)
+  if follow then parts[#parts + 1] = "++" end
+  return table.concat(parts, " ")
+end
+
 -- Markername mit neuen Zeiten: changes.f / changes.d = spec (setzen), false (entfernen) oder nil (lassen).
 -- Lesbare Befehle der geänderten Zeiten fallen weg, die neuen stehen am Ende vor "++". Alles andere bleibt.
 function M.marker_with_times(raw, changes)

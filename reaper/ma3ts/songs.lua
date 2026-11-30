@@ -201,6 +201,13 @@ function M:set_time(id, what, spec)
   end }, "MA3: Fade/Delay im Marker")
 end
 
+-- Name eines Markers aus der Tabelle; Befehle (/f, /d) und "++" bleiben (ein Undo-Schritt)
+function M:set_name(id, name)
+  return self.deps.project.rename_markers({ [id] = function(raw)
+    return core.marker_with_name(raw, name)
+  end }, "MA3: Markername")
+end
+
 -- "Übernehmen": die in MA geänderten Zeiten (In-Wert in Sekunden) in die Markernamen schreiben
 function M:adopt(ids)
   local want, rename = {}, {}

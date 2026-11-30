@@ -152,6 +152,20 @@ do
   eq(pm("Intro /f"), "Intro /f|false|-|-", "ohne Zahl kein Befehl")
   eq(pm("Intro"), "Intro|false|-|-", "ohne Befehle unverändert")
 
+  -- Namen aus der Tabelle: Befehle und ++ bleiben
+  local mn = core.marker_with_name
+  eq(mn("Drop /f2b /d1t ++", "Big Drop"), "Big Drop /f2b /d1t ++", "Name ersetzt, Befehle und ++ bleiben")
+  eq(mn("Hit++", "Hit 2"), "Hit 2 ++", "++ direkt am Namen bleibt")
+  eq(mn("/d1t Chorus /f=2,6", "Refrain"), "Refrain /d1t /f=2,6", "Befehle vorne und mit = bleiben, wie geschrieben")
+  eq(mn("Drop /f2x", "Drop"), "Drop", "unlesbarer Befehl gehört zum Namen")
+  eq(mn("Intro", ' Big  "Intro" '), "Big 'Intro'", "Name bereinigt wie für MA")
+  for _, raw in ipairs({ "Drop /f2b /d1t ++", "Hit++", "/d1t Chorus /f=2,6", "AC/DC 1/F2", "more /f3t /d2b" }) do
+    local name, follow, t = core.parse_marker(raw)
+    local name2, follow2, t2 = core.parse_marker(mn(raw, name))
+    check(name2 == name and follow2 == follow and core.spec_text(t2.f or { n = 0, unit = "-" }) == core.spec_text(t.f or { n = 0, unit = "-" })
+      and core.spec_text(t2.d or { n = 0, unit = "-" }) == core.spec_text(t.d or { n = 0, unit = "-" }), "gleicher Name ändert nichts an der Bedeutung: " .. raw)
+  end
+
   -- Zeiten aus der Tabelle in den Markernamen schreiben
   local function mt(raw, f, d) return core.marker_with_times(raw, { f = f, d = d }) end
   local s2b, s1t, s26 = { n = 2, unit = "b" }, { n = 1, unit = "t" }, { n = 2.6, unit = "s" }

@@ -1,7 +1,7 @@
 -- lua tests/run.lua   (aus dem Projektordner): alle Tests
 package.path = "reaper/?.lua;tests/?.lua;" .. package.path
 local T = require("lib")
-local files = { "core_test", "artnet_test", "protocol_test", "plugin_test", "net_test", "songs_test", "flags_test" }
+local files = { "core_test", "artnet_test", "protocol_test", "plugin_test", "net_test", "songs_test", "flags_test", "autostart_test" }
 for _, f in ipairs(arg[1] and { arg[1] } or files) do
   local before_p, before_f = T.passed, T.failed
   local ok, e = pcall(dofile, "tests/" .. f .. ".lua")

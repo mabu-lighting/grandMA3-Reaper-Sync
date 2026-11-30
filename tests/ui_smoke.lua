@@ -129,12 +129,14 @@ end
 STEPS[126] = function(song)
   song:set_time(song.R.markers[2].id, "f", { n = 2, unit = "b" })
   song:adopt({ song.R.markers[1].id })
+  song:set_name(song.R.markers[5].id, "Finale")
   song:changed(reaper.time_precise())
 end
 STEPS[128] = function(song)
   local names = marker_names()
-  L("Marker nach Tabelle und Übernehmen: %s; Undo %s", names, tostring(reaper.Undo_CanUndo2(0)))
-  expect(names == "Start /f5 | Intro /f2b | Hit++ | Drop /f2b /d1t ++ | Ende /f=2,6", "Markernamen: %s", names)
+  L("Marker nach Tabelle, Name und Übernehmen: %s; Undo %s; Autostart-Aktion %s", names, tostring(reaper.Undo_CanUndo2(0)),
+    tostring(api.ui.autostart))
+  expect(names == "Start /f5 | Intro /f2b | Hit++ | Drop /f2b /d1t ++ | Finale /f=2,6", "Markernamen: %s", names)
   expect(song.R.markers[1].fade == 5 and song.R.markers[1].own_f, "übernommener Wert gilt in Reaper")
   expect(#song:drifts() == 0, "nach dem Übernehmen keine Abweichung mehr")
   api.net.connected = false

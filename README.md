@@ -121,7 +121,8 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    **Fade** ist der Standard für jeden Main-Cue: *Unverändert* (MA behält seine Zeiten, nur Marker mit `/f` oder `/d`
    setzen Zeiten) oder ein Wert in *Sekunden*, *Beats* oder *Takte*; das Delay ist dann 0. Marker mit `/f` oder `/d`
    haben eigene Zeiten.
-   **Tabelle:** Die Spalten *Fade* und *Delay* sind Eingabefelder. Eine Eingabe wie `2b`, `1t` oder `2,6` (Sekunden)
+   **Tabelle:** Der *Marker*-Name ist ein Eingabefeld: Klicken, ändern, Enter benennt den Marker in REAPER um; Befehle
+   wie `/f2b` und `++` bleiben dabei im Marker. Die Spalten *Fade* und *Delay* sind ebenfalls Eingabefelder. Eine Eingabe wie `2b`, `1t` oder `2,6` (Sekunden)
    schreibt `/f…` bzw. `/d…` in den Markernamen (ein Undo-Schritt in REAPER). Ein leeres Feld entfernt die eigene Zeit,
    dann gilt der Standard. Ohne eigene Zeit steht der Standard grau im Feld, bei *Unverändert* der Wert aus MA. Neben
    Beats und Takten stehen die Sekunden. Die Spalte *Cue* zeigt die Cue-Nummer aus MA (mit Follow-Cue).
@@ -142,6 +143,13 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    die Ziel-Cue-Nummer. Noten ohne Sequenz oder Trigger werden ignoriert.
 5. **Sync** klicken oder **Live** einschalten. Die Statuszeile darunter zeigt, ob MA aktuell ist; die volle Meldung des
    letzten Syncs erscheint beim Darüberfahren.
+
+**Fenster beim Start von REAPER wieder öffnen:** Im Tab **Einstellungen** unter *REAPER* den Schalter **Beim Start von
+REAPER wieder öffnen** einschalten. War das Fenster beim Beenden von REAPER offen, öffnet es sich beim nächsten Start
+wieder; wurde es vorher geschlossen, bleibt es zu. Dafür trägt das Script oben in `Scripts/__startup.lua` (REAPER führt
+diese Datei beim Start aus) einen eigenen Abschnitt ein; andere Zeilen der Datei bleiben unverändert. Schalter aus
+entfernt den Abschnitt. Position, Größe und Andocken des Fensters merkt sich ReaImGui. Der Schalter braucht das Script
+als Aktion (Aktionsliste oder Installer).
 
 Alle Song-Einstellungen werden im Reaper-Projekt gespeichert (Projekt speichern nicht vergessen). IP/Port der MA-Verbindung und die Art-Net-Ziele gelten global für alle Songs.
 
@@ -260,7 +268,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (697 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (740 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
     Prüfung des Plugins), Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
   - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
@@ -275,6 +283,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
     Nachfrage zum Follow-Cue, Abweichung in MA, Übernehmen, In Cue, Tabelle, Executors nur mit Button
   - `flags_test`: Fade-Fahnen gegen nachgebaute Lane- und Regionen-API: Plan aus Markern, eigene Lane, nur Abweichungen
     ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER
+  - `autostart_test`: Abschnitt in `__startup.lua` eintragen und entfernen (fremde Zeilen bleiben, leere Datei wird
+    gelöscht), Abschnitt ausführen (öffnet nur bei `window_open` = 1, Fehler brechen die Datei nicht ab)
 - Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
   veraltete Dateien)
 - Oberfläche: `bash tests/ui_smoke.sh` zeichnet alle Tabs in einer eigenen REAPER-Instanz (braucht REAPER und ReaImGui;
@@ -283,6 +293,10 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Prüft auch die Fade-Fahnen im echten REAPER: sechs Fahnen an den erwarteten Stellen (120 BPM 4/4), fünf Marker
   unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt. Executors ohne Button nicht im Dokument;
   Abweichung in MA erkannt; Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt).
+- REAPER 7.79 (isolierte Instanz) mit dem echten Script als Aktion: `Scripts/__startup.lua` läuft beim Start; der Abschnitt
+  startet das Script bei `window_open` = 1 (UDP-Sockets offen), bei 0 nicht; ein Fehler weiter unten in der Datei stört
+  ihn nicht. Nach regulärem Beenden steht `window_open` = 1 in `reaper-extstate.ini`. `ReverseNamedCommandLookup`
+  liefert den Aktionsnamen ohne „_“.
 - REAPER 7.79 (isolierte Instanz): `SetProjectMarkerByIndex2` benennt einen Marker um und behält GUID, Position und
   Farbe; im Undo-Block entsteht ein Undo-Schritt.
 - REAPER 7.79 (isolierte Instanz), Ruler-Lane-API gemessen: Lanes ab 0, `RULER_LANE_ORDER:<Anzahl>` = -1 hängt eine
@@ -426,6 +440,8 @@ reaper/ma3ts/core.lua         Song → Sync-Dokument (ohne Reaper-API)
 reaper/ma3ts/protocol.lua     Protokoll beider Seiten: Version, Vokabular, Schlüssel, Teilen (Kopie im Plugin)
 reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung, Abfrage der Cue-Zeiten)
 reaper/ma3ts/artnet.lua       Art-Net-Timecode: Paket und Sender
+reaper/ma3ts/flags.lua        Fade-Fahnen als Regionen in der Ruler-Lane „MA3 Fades“
+reaper/ma3ts/autostart.lua    Fenster beim Start von REAPER wieder öffnen (Abschnitt in Scripts/__startup.lua)
 reaper/ma3ts/json.lua         rxi/json.lua (MIT), identisch mit der MA-Version
 grandma3/ReaperSync.xml|.lua  grandMA3-Plugin (UDP-Server, Cues, Tracks)
 tools/embed_shared.lua        protocol.lua ins Plugin schreiben
