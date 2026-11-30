@@ -1,26 +1,25 @@
 -- ma3ts/net.lua
--- UDP-Client zum grandMA3-Plugin "ReaperSync". Nachrichten und Schlüssel: ma3ts/protocol.lua.
+-- UDP-Client zum grandMA3-Plugin "ReaperSync". Nachrichten, Dokument und Schlüssel: ma3ts/protocol.lua (Kopf).
 --
---   Reaper → MA: hello | list {what, from} | sync {id, doc} | times {id, seq} | Teile
---   MA → Reaper: hello {v, show, ma, plugin} | list {what, from, items, next} | missing {id, parts}
---                | result {id, ok, msg, times, ...} | times {id, seq, cues} | transport {cmd} | auth {reason} | Teile
+-- Nicht blockierend: poll() läuft in der defer-Schleife. Zeiten und Listen: protocol.HEARTBEAT, PEER_TIMEOUT,
+-- SYNC_RETRY, SYNC_TRIES, LISTS.
 --
--- Nicht blockierend: poll() läuft in der defer-Schleife.
+-- Felder für die Oberfläche (nur lesen):
+--   connected  true, solange MA antwortet
+--   info       {show, ma, plugin} aus dem letzten hello von MA, sonst nil
+--   problem    Text, warum keine Verbindung möglich ist (Schlüssel, Version, Senden, LuaSocket fehlt), sonst nil
+--   remedy     was dagegen hilft, wenn es nicht an der Verbindung liegt (nur offline), sonst nil
+-- Rückrufe (zuweisen): on_result(res), on_times({seq, cues}), on_transport(cmd)
+-- offline(problem, remedy) liefert ein Objekt mit derselben Schnittstelle, das nie verbindet.
 
 local json = require("ma3ts.json")
 local protocol = require("ma3ts.protocol")
 
 local M = {}
 
-M.HEARTBEAT = 2.0
-M.TIMEOUT = 6.0
-M.SYNC_RETRY = 2.5
-M.SYNC_TRIES = 4
 M.LIST_RETRY = 1.5
 M.LIST_REFRESH = 30 -- s: nach einem Sync die Listen spätestens dann neu laden, auch ohne gemeldete Änderung
 M.TIMES_EVERY = 2.0 -- s: Cue-Zeiten der Main-Sequenz abfragen (eine Änderung in MA meldet sonst niemand)
-
-M.LISTS = { "tc", "seq" }
 
 -- LuaSocket suchen: lib/ neben dem Script (Installer), MA Tools MArkers, ReaPack "Mavriq Lua Sockets"
 function M.load_socket(script_dir, resource_path)
@@ -42,7 +41,7 @@ end
 
 local function empty_lists()
   local l = {}
-  for _, what in ipairs(M.LISTS) do l[what] = {} end
+  for _, list in ipairs(protocol.LISTS) do l[list.name] = {} end
   return l
 end
 
@@ -55,15 +54,13 @@ local function auth_text(reason) return AUTH_TEXT[reason] or AUTH_TEXT[protocol.
 function M.new(socket, clock)
   local c = setmetatable({
     clock = clock,
-    ip = "127.0.0.1", port = 9300,
-    connected = false,
-    info = nil,             -- {show, ma, plugin}
-    problem = nil,          -- Text, wenn keine Verbindung möglich ist (Schlüssel, Version, Senden)
+    ip = "127.0.0.1", port = protocol.DEFAULT_PORT,
+    connected = false, info = nil, problem = nil,
     last_rx = -1, last_hello = -1,
     lists = empty_lists(),  -- [what][no] = {name=, owner={id, project}|nil}
     list_state = {},        -- what → {from, asked, done}
     lists_at = -1,
-    sync = nil,             -- laufender Sync: {id, parts, started, sent, tries}
+    sync = nil,             -- laufender Sync: {id, parts, sent, tries}
     times_seq = nil, times_req = nil, times_at = -1, -- Abfrage der Cue-Zeiten (watch_times)
     on_result = nil, on_transport = nil, on_times = nil,
     auth = protocol.session("", tostring(clock())),
@@ -77,12 +74,11 @@ function M.new(socket, clock)
   return c
 end
 
--- Verbunden und frei für einen Sync
 function M:ready() return self.connected and not self.sync end
 
 -- Eintrag der MA-Liste what ("tc" | "seq"): Name und Besitzer {id, project} oder nil
 function M:entry(what, no)
-  local e = no and self.lists[what][no]
+  local e = self.lists[what][no]
   if e then return e.name, e.owner end
   return nil
 end
@@ -114,7 +110,6 @@ function M:set_target(ip, port)
 end
 
 function M:set_key(key)
-  key = key or ""
   if key == self.auth.key then return end
   self.auth = protocol.session(key, tostring(self.clock()))
   self.problem = nil
@@ -160,15 +155,13 @@ function M:start_sync(doc)
   local id = new_id()
   self.times_req = nil -- eine Antwort von vor dem Sync wäre veraltet
   local parts = protocol.split(self.auth, json, { t = "sync", id = id, doc = doc }, self.peer_sid)
-  self.sync = { id = id, parts = parts, started = self.clock(), sent = self.clock(), tries = 1 }
+  self.sync = { id = id, parts = parts, sent = self.clock(), tries = 1 }
   send_all(self)
 end
 
 local function finish_sync(self, res)
-  local s = self.sync
   self.sync = nil
   self.times_at = self.clock()
-  res.duration = self.clock() - s.started
   -- MA meldet geänderte Listen; Änderungen von Hand in MA meldet niemand, deshalb auch nach LIST_REFRESH
   if res.lists_changed or self.clock() - self.lists_at > M.LIST_REFRESH then self:refresh_lists() end
   if self.on_result then self.on_result(res) end
@@ -195,7 +188,8 @@ function M:handle(msg, from_ip, from_port)
     local list, st = self.lists[msg.what], self.list_state[msg.what]
     if not (list and st and not st.done and msg.from == st.from) then return end
     for _, it in ipairs(msg.items or {}) do
-      list[it[1]] = { name = it[2], owner = it[3] and { id = it[3], project = it[4] } or nil }
+      local no, name, owner = protocol.read_list_item(it)
+      list[no] = { name = name, owner = owner }
     end
     if msg.next then request_list(self, msg.what, msg.next) else self.list_state[msg.what] = { done = true } end
   elseif t == "missing" and self.sync and msg.id == self.sync.id then
@@ -214,7 +208,7 @@ end
 function M:poll()
   local now = self.clock()
   for _ = 1, 200 do
-    local data, from_ip, from_port = self.udp:receivefrom(65535) -- ohne Größe liest LuaSocket nur 8192 Bytes
+    local data, from_ip, from_port = self.udp:receivefrom(protocol.RECV_SIZE)
     if not data then break end
     local msg, why, hint = protocol.unpack(self.auth, json, data)
     if msg and msg.t == "auth" then
@@ -229,25 +223,25 @@ function M:poll()
       self.problem = "MA hat keinen Schlüssel"
     end
   end
-  if now - self.last_hello >= M.HEARTBEAT then
+  if now - self.last_hello >= protocol.HEARTBEAT then
     self.last_hello = now
     self:send({ t = "hello", v = protocol.VERSION })
   end
-  if self.connected and now - self.last_rx > M.TIMEOUT then self.connected = false end
+  if self.connected and now - self.last_rx > protocol.PEER_TIMEOUT then self.connected = false end
   if self.connected and self.times_seq and not self.sync and now - self.times_at >= M.TIMES_EVERY then
     self.times_at, self.times_req = now, new_id()
     self:send({ t = "times", id = self.times_req, seq = self.times_seq })
   end
   if self.connected then
-    for _, what in ipairs(M.LISTS) do
-      local st = self.list_state[what]
-      if not st then request_list(self, what, 0)
-      elseif not st.done and now - st.asked > M.LIST_RETRY then request_list(self, what, st.from) end
+    for _, list in ipairs(protocol.LISTS) do
+      local st = self.list_state[list.name]
+      if not st then request_list(self, list.name, 0)
+      elseif not st.done and now - st.asked > M.LIST_RETRY then request_list(self, list.name, st.from) end
     end
   end
   local s = self.sync
-  if s and now - s.sent > M.SYNC_RETRY then
-    if s.tries >= M.SYNC_TRIES then
+  if s and now - s.sent > protocol.SYNC_RETRY then
+    if s.tries >= protocol.SYNC_TRIES then
       finish_sync(self, { ok = false, timeout = true, msg = "Keine Antwort von MA (Plugin gestartet?)" })
     else
       s.tries, s.sent = s.tries + 1, now
@@ -258,6 +252,17 @@ end
 
 function M:close()
   if self.udp then self.udp:close(); self.udp = nil end
+end
+
+-- Ersatz ohne Netz (LuaSocket fehlt): dieselbe Schnittstelle, nie verbunden, problem und remedy bleiben stehen
+function M.offline(problem, remedy)
+  local function none() end
+  return {
+    connected = false, info = nil, problem = problem, remedy = remedy,
+    ready = function() return false end, entry = function() return nil end, entries = function() return {} end,
+    list_complete = function() return false end,
+    poll = none, set_target = none, set_key = none, watch_times = none, close = none, start_sync = none,
+  }
 end
 
 return M

@@ -16,21 +16,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.7.0"
-
--- Einstellungen des Servers; in der Show gespeichert (Show-Variablen ReaperSync_*, siehe SETTINGS)
-local CFG = {
-  PORT = 9300,
-  BIND_IP = "0.0.0.0",
-  ALLOW_IP = "", -- leer = alle
-  KEY = "",      -- leer = ohne Schlüssel
-}
-
-local GROUP_NAME = "Reaper"            -- TrackGroup für neue Tracks
-local CUE_PREFIX = "RS:"               -- Cue-Notiz "RS:<Marker-ID>"
-local LEGACY_TRACK_NOTE = "ReaperSync" -- Track-Notiz von Versionen vor 3.0
-local SYNC_BURST, SYNC_PER_S = 5, 1    -- höchstens 5 Syncs am Stück, danach einer pro Sekunde
-local DONE_KEEP = 20                   -- so viele Ergebnisse für Wiederholungen aufheben
+local VERSION = "4.8.0"
 
 local socket_ok, socket = pcall(require, "socket")
 local json_ok, json = pcall(require, "json")
@@ -42,8 +28,15 @@ local PROTOCOL = (function()
 -- Eine Quelle für beide Seiten: Das Plugin enthält diese Datei unverändert (tools/embed_shared.lua),
 -- tests/protocol_test.lua prüft die Kopie.
 --
--- Nachrichten sind JSON-Tabellen mit Feld t. Eine Nachricht über MAX_DGRAM Bytes geht in Teilen
--- {t="part", id, i, n, d}; der Empfänger setzt sie mit assembler() wieder zusammen.
+-- Nachrichten sind JSON-Tabellen mit Feld t:
+--   Reaper → MA: hello {v} | list {what, from} | sync {id, doc} | times {id, seq}
+--   MA → Reaper: hello {v, show, ma, plugin} | list {what, from, items, next} | missing {id, parts}
+--                | result {id, ok, msg, warnings, lists_changed, times, unfollowed, conflict, conflicts}
+--                | times {id, seq, cues} | transport {cmd} | auth {reason}
+--   Listen: LISTS, Einträge list_item. Sync-Dokument (doc): Abschnitt "Sync-Dokument" unten. Cue-Zeiten (times,
+--   cues): TIMES, dort auch unfollowed und conflicts. Fehlende Teile (part) fordert MA mit missing an.
+-- Eine Nachricht über MAX_DGRAM Bytes geht in Teilen {t="part", id, i, n, d}; der Empfänger setzt sie mit
+-- assembler() wieder zusammen.
 --
 -- Mit Schlüssel ist jedes Paket "RS1 <HMAC-SHA256 als Hex> <JSON>", im JSON zusätzlich
 -- s = Sitzung des Absenders, c = Zähler des Absenders, p = Sitzung des Empfängers:
@@ -56,8 +49,46 @@ local M = {}
 
 M.VERSION = 6
 
--- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen)
-M.MAX_DGRAM = 8000
+-- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen).
+-- Darum lesen beide Seiten mit RECV_SIZE und senden höchstens MAX_DGRAM.
+M.MAX_DGRAM, M.RECV_SIZE = 8000, 65535
+
+-- Verbindung: Reaper sendet alle HEARTBEAT Sekunden ein hello; ohne Antwort seit PEER_TIMEOUT Sekunden gilt die
+-- Gegenstelle als getrennt. Ein Sync ohne Ergebnis geht nach SYNC_RETRY Sekunden erneut, höchstens SYNC_TRIES mal.
+M.DEFAULT_PORT = 9300
+M.HEARTBEAT, M.PEER_TIMEOUT = 2.0, 6.0
+M.SYNC_RETRY, M.SYNC_TRIES = 2.5, 4
+
+-- Listen aus der Show zur Auswahl in Reaper: name = what in den Nachrichten, pool = Pool in MA (DataPool).
+-- Ein Eintrag ist {Nummer, Name} oder {Nummer, Name, Projekt-ID, Projekt}.
+M.LISTS = { { name = "tc", pool = "Timecodes" }, { name = "seq", pool = "Sequences" } }
+M.LIST = {}
+for _, l in ipairs(M.LISTS) do M.LIST[l.name] = l end
+function M.list_item(no, name, owner)
+  if owner then return { no, name, owner.id, owner.project } end
+  return { no, name }
+end
+-- → Nummer, Name, Besitzer {id=, project=} oder nil
+function M.read_list_item(it) return it[1], it[2], it[3] and { id = it[3], project = it[4] } or nil end
+
+-- Namen für das Sync-Dokument: Steuerzeichen und Leerraum zusammengefasst, " wird ' (Namen landen in MA-Befehlen
+-- zwischen "...").
+function M.clean(s)
+  s = tostring(s or ""):gsub("%c", " "):gsub('"', "'"):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  return s
+end
+
+-- Name, wie MA ihn speichert: MA entfernt beim Benennen still . ; * , \ | { } & $ ? ~ (in onPC 2.5.1.1 gemessen: aus
+-- "Hit 1.5" wird "Hit 15"). Das Plugin bereinigt Namen vorher genauso, sonst weicht der Name nach jedem Sync ab.
+-- Höchstens MA_NAME_MAX Bytes, gekürzt an einer Zeichengrenze (UTF-8: ein Folgebyte 10xxxxxx gehört zum Zeichen davor).
+M.MA_NAME_MAX = 120
+function M.ma_name(s)
+  s = M.clean((tostring(s or ""):gsub("[%.;%*,\\|{}&%$%?~]", "")))
+  if #s <= M.MA_NAME_MAX then return s end
+  local cut = M.MA_NAME_MAX
+  while cut > 0 and (s:byte(cut + 1) & 0xC0) == 0x80 do cut = cut - 1 end
+  return (s:sub(1, cut):gsub("%s+$", ""))
+end
 
 -- Trigger, die grandMA3 im Timecode als Token kennt.
 -- release: Note-Ende erzeugt ein Release (Taste loslassen). cue: braucht eine Ziel-Cue-Nummer.
@@ -78,24 +109,53 @@ for i = 1, 16 do M.SLOTS[#M.SLOTS + 1] = tostring(i) end
 M.SLOT = {}
 for _, s in ipairs(M.SLOTS) do M.SLOT[s] = true end
 
--- Executors auf einer Page: Main auf 2xx, zwei hoch (belegt 3xx mit), Bumps ab 1xx in der Reihenfolge des Dokuments.
--- Ein Wing hat 15 Spalten (Wing 1: 101/201, Wing 2: 116/216 ...), eine Reihe 90 (MA: 101-190).
-M.MAX_PAGE, M.WINGS, M.WING_COLUMNS, M.ROW_COLUMNS = 9999, 6, 15, 90
-
--- {main=2xx, main_top=3xx, bumps={1xx | false, ...}}; false = kein Platz mehr in der Reihe
-function M.exec_layout(wing, n_bumps)
-  local col = (wing - 1) * M.WING_COLUMNS + 1
-  local bumps = {}
-  for i = 1, n_bumps do
-    local c = col + i - 1
-    bumps[i] = c <= M.ROW_COLUMNS and (100 + c) or false
+-- Bumps des Dokuments mit eigener Sequenz, dazu die Bumps auf der Main-Sequenz (bekommen weder Track noch Executor;
+-- das Plugin meldet sie)
+function M.bumps_of(doc)
+  local main_seq, ok, on_main = doc.main and doc.main.seq, {}, {}
+  for _, b in ipairs(doc.bumps or {}) do
+    if b.seq == main_seq then on_main[#on_main + 1] = b else ok[#ok + 1] = b end
   end
-  return { main = 200 + col, main_top = 300 + col, bumps = bumps }
+  return ok, on_main
 end
 
--- Cue-Zeiten (Fade, Delay) eines Main-Cues. MA meldet je Zeit In und Out: {i=, o=}, jeweils Sekunden, "CueTiming"
--- (Out folgt In) oder der Name eines Timing-Masters. Das Plugin merkt sich in der Cue-Notiz den zuletzt geschriebenen
--- Wert (base). Daraus erkennen beide Seiten gleich, wer eine Zeit geändert hat.
+-- Executors auf einer Page: Main auf 2xx, MAIN_HEIGHT hoch (belegt 3xx mit), Bumps ab 1xx in der Reihenfolge des
+-- Dokuments. Ein Wing hat 15 Spalten (Wing 1: 101/201, Wing 2: 116/216 ...), eine Reihe 90 (MA: 101-190).
+-- Executor-Nummer = Reihe * 100 + Spalte; Height wächst nach oben (+100), Width nach rechts (+1).
+M.MAX_PAGE, M.WINGS, M.WING_COLUMNS, M.ROW_COLUMNS, M.MAIN_HEIGHT = 9999, 6, 15, 90, 2
+
+--[[
+ Plan für exec = {page=, wing=}: { page=, main = 2xx | nil (ohne Main-Sequenz), main_top = 3xx,
+   bumps = { {bump = Bump aus doc.bumps, no = 1xx | false (kein Platz mehr in der Reihe)}, ... },
+   managed(no) = true für die Felder, die das Projekt verwaltet (Main-Feld und Reihe 1xx ab dem Wing) }
+]]
+function M.exec_plan(doc, exec)
+  local col = (exec.wing - 1) * M.WING_COLUMNS + 1
+  local plan = { page = exec.page, main_top = 300 + col, bumps = {} }
+  if doc.main then plan.main = 200 + col end
+  for i, b in ipairs((M.bumps_of(doc))) do
+    local c = col + i - 1
+    plan.bumps[i] = { bump = b, no = c <= M.ROW_COLUMNS and (100 + c) or false }
+  end
+  function plan.managed(no) return (no // 100 == 1 and no % 100 >= col) or no == 200 + col end
+  return plan
+end
+
+--[[
+ Cue-Zeiten der Main-Cues. Marker im Dokument tragen fade/delay in Sekunden (nil: Reaper verwaltet die Zeit nicht).
+ MA meldet die Cues je Marker-ID (Nachricht "times" und Ergebnis eines Syncs):
+   { n = "4" (Cue), fn = "4.1" (Follow-Cue) | nil, f = {i=, o=}, d = {i=, o=}, b = {f=, d=} | nil }
+ i/o = In/Out: Sekunden, "CueTiming" (Out folgt In) oder der Name eines Timing-Masters.
+ b = die Zeiten, die das Plugin zuletzt geschrieben hat (Cue-Notiz). Daraus erkennen beide Seiten gleich, wer eine
+ Zeit geändert hat (time_state).
+ Weitere Felder im Ergebnis eines Syncs (result):
+   unfollowed = { [Marker-ID] = "4.1" (Cue-Nummer) } | nil: Follow-Cues, deren Marker kein "++" mehr hat.
+     Sie bleiben in MA stehen; Reaper fragt nach (drop_follow im Dokument löscht sie).
+   conflicts = { { kind = "Timecode" | "Sequenz", no = Nummer, name = Name in MA, owner = Projektname | nil }, ... }
+     nur mit conflict = true: Ziele eines anderen Projekts (owner) oder ohne Projekt, aber mit Inhalt (owner = nil).
+     Nichts wurde geändert; takeover im Dokument übernimmt die Ziele.
+]]
+M.TIMES = { { key = "fade", short = "f", label = "Fade" }, { key = "delay", short = "d", label = "Delay" } }
 M.TIME_EPS = 0.005
 M.OUT_FOLLOWS_IN = "CueTiming"
 
@@ -113,8 +173,15 @@ function M.time_action(want, ma, base, force)
   return "drift"
 end
 
--- Transport-Befehle aus den MA-Macros an Reaper
-M.TRANSPORT = { "playpause", "forward", "back" }
+-- time_action für die Zeit tk (aus TIMES) des Markers m und seines Cue-Eintrags entry
+function M.time_state(m, entry, tk, force)
+  return M.time_action(m[tk.key], entry[tk.short], entry.b and entry.b[tk.short], force)
+end
+
+-- Transport-Befehle aus den MA-Macros an Reaper (Macro "Reaper Play/Pause" in MA, Anzeige "MA: Play/Pause" in Reaper)
+M.TRANSPORT = { { name = "playpause", label = "Play/Pause" }, { name = "forward", label = "vor" }, { name = "back", label = "zurück" } }
+M.TRANSPORT_BY_NAME = {}
+for _, t in ipairs(M.TRANSPORT) do M.TRANSPORT_BY_NAME[t.name] = t end
 
 -- Größte Pool-Nummer, die das Plugin annimmt
 M.MAX_POOL = 99999
@@ -133,6 +200,10 @@ M.AUTH_REASON = { unsigned = "key_required", bad_mac = "bad_key" }
 
 M.PREFIX = "RS1 "
 M.WINDOW = 512
+-- Zählerfenster für höchstens MAX_PEERS Sitzungen der Gegenseite; eine Flut neuer Sitzungen leert sie alle (jede
+-- echte Gegenstelle baut ihre Sitzung mit dem nächsten hello neu auf). Alte Zähler fallen nur alle PRUNE_EVERY
+-- Pakete heraus: das Aufräumen läuft über das ganze Fenster und kostet sonst bei jedem Paket.
+M.MAX_PEERS, M.PRUNE_EVERY = 32, 128
 
 local MASK = 0xffffffff
 local K = {
@@ -252,7 +323,7 @@ function M.unpack(st, json, data)
   if m.t ~= "hello" and m.p ~= st.sid then return nil, "stale" end
   local pr = st.peers[s]
   if not pr then
-    if st.npeers >= 32 then st.peers, st.npeers = {}, 0 end
+    if st.npeers >= M.MAX_PEERS then st.peers, st.npeers = {}, 0 end
     pr = { max = 0, seen = {} }
     st.peers[s], st.npeers = pr, st.npeers + 1
   end
@@ -260,7 +331,7 @@ function M.unpack(st, json, data)
   pr.seen[c] = true
   if c > pr.max then
     pr.max = c
-    if c % 128 == 0 then for k in pairs(pr.seen) do if k <= c - M.WINDOW then pr.seen[k] = nil end end end
+    if c % M.PRUNE_EVERY == 0 then for k in pairs(pr.seen) do if k <= c - M.WINDOW then pr.seen[k] = nil end end end
   end
   return m
 end
@@ -337,11 +408,28 @@ function Assembler:stale(now, after, fn)
 end
 
 ---------------------------------------------------------------------------
--- Sync-Dokument (Aufbau: ma3ts/core.lua make_doc). Das Plugin prüft es vor jeder Änderung,
--- Reaper vor dem Senden. nil oder Fehlermeldung.
+-- Sync-Dokument. Reaper baut es (ma3ts/core.lua make_doc) und prüft es vor dem Senden, das Plugin vor jeder Änderung
+-- (check_doc: nil oder Fehlermeldung).
+--
+-- doc = {
+--   v = VERSION, project = { id=, name= }, tag = "Opening" | nil,
+--   tc = { no=, name=, offset=sek, duration=sek, slot=SLOTS | nil, slot_offset=sek | nil },
+--   main = { seq=, name=, trigger=MAIN_TRIGGERS,
+--            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
+--   bumps = { {seq=, cue=?, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1|0}, ... }}, ... },
+--   takeover = true | nil,      -- Ziele trotz anderem Besitzer übernehmen
+--   force_names = true | nil,   -- alle Namen neu setzen, auch von Hand vergebene
+--   drop_follow = { Marker-ID, ... } | nil,  -- Follow-Cues dieser Marker (ohne "++") löschen
+--   force_times = { Marker-ID, ... } | nil,  -- Fade/Delay auch über eine Änderung in MA schreiben
+--   exec = { page=, wing=1..WINGS } | nil,   -- Executors zuweisen (exec_plan); bumps[i].key = Taste
+-- }
+-- Marker-Zeiten fade/delay: TIMES (nil = in MA unverändert). Event: {Zeit, Trigger aus TRIGGERS, 1 = Press | 0 = Release}.
+-- bumps[i].note: Notenname allein, nur für Shows von vor 3.0 (Migration, siehe Plugin).
+-- Timecode und Sequenzen heißen nach dem Projekt ("Opening", "Main - Opening", "Clap - Opening").
 ---------------------------------------------------------------------------
 
-local function pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
+function M.pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
+local pool_no = M.pool_no
 local function time_ok(t) return type(t) == "number" and t == t and t >= 0 and t <= 1e6 end
 local function list_ok(v, max) return v == nil or (type(v) == "table" and #v <= max) end
 local function int_in(v, lo, hi) return type(v) == "number" and v == math.floor(v) and v >= lo and v <= hi end
@@ -361,13 +449,14 @@ function M.check_doc(doc)
   local mn = doc.main
   if mn ~= nil then
     if type(mn) ~= "table" or not pool_no(mn.seq) then return "Ungültige Main-Sequenz" end
-    if mn.trigger ~= nil and not M.MAIN_TRIGGER[mn.trigger] then return "Ungültiger Main-Trigger " .. tostring(mn.trigger) end
+    if not M.MAIN_TRIGGER[mn.trigger] then return "Ungültiger Main-Trigger " .. tostring(mn.trigger) end
     if not list_ok(mn.markers, 5000) then return "Zu viele Marker" end
     for _, m in ipairs(mn.markers or {}) do
       if type(m.id) ~= "string" or m.id == "" then return "Marker ohne ID" end
       if not time_ok(m.t) then return "Ungültige Marker-Zeit" end
-      if m.fade ~= nil and not time_ok(m.fade) then return "Ungültige Fade-Zeit" end
-      if m.delay ~= nil and not time_ok(m.delay) then return "Ungültige Delay-Zeit" end
+      for _, tk in ipairs(M.TIMES) do
+        if m[tk.key] ~= nil and not time_ok(m[tk.key]) then return "Ungültige " .. tk.label .. "-Zeit" end
+      end
     end
   end
   if not list_ok(doc.drop_follow, 5000) then return "Zu viele Follow-Cues zum Löschen" end
@@ -401,31 +490,41 @@ return M
 end)()
 -- END ma3ts/protocol.lua
 
+-- Einstellungen des Servers; in der Show gespeichert (Show-Variablen ReaperSync_*, siehe SETTINGS)
+local CFG = {
+  PORT = PROTOCOL.DEFAULT_PORT,
+  BIND_IP = "0.0.0.0",
+  ALLOW_IP = "", -- leer = alle
+  KEY = "",      -- leer = ohne Schlüssel
+}
+
+local GROUP_NAME = "Reaper"     -- TrackGroup für neue Tracks
+local CUE_PREFIX = "RS:"        -- Cue-Notiz, siehe cue_link
+-- Token-Eimer gegen Sync-Fluten: SYNC_BURST am Stück, danach SYNC_PER_S je Sekunde. Reaper wiederholt einen
+-- unbeantworteten Sync nach PROTOCOL.SYNC_RETRY s; DONE_KEEP Ergebnisse bleiben für solche Wiederholungen.
+local SYNC_BURST, SYNC_PER_S, DONE_KEEP = 5, 1, 20
+-- Fehlen Teile einer Nachricht seit so vielen Sekunden, fordert das Plugin sie nach
+local PART_ASK_AFTER = 0.6
+-- Höchstens so viele Pakete je Durchlauf der Server-Schleife (alle 0,02 s): MA soll dazwischen weiterlaufen
+local STEP_PACKETS = 100
+
 local function log(fmt, ...) Printf("[ReaperSync] " .. fmt, ...) end
 local function err(fmt, ...) ErrPrintf("[ReaperSync] " .. fmt, ...) end
-local function now() return Time() end
 
 ---------------------------------------------------------------------------
 -- Namen, Zeit und XML
 ---------------------------------------------------------------------------
 
--- MA entfernt diese Zeichen beim Benennen still (in onPC 2.5.1.1 gemessen: aus "Hit 1.5" wird "Hit 15").
--- Namen deshalb vorher genauso bereinigen, sonst weicht der Name nach jedem Sync ab und wird erneut gesetzt.
--- Anführungszeichen und Steuerzeichen fallen ebenfalls weg: Namen landen in Befehlen zwischen "...".
-local function ma_name(s)
-  s = tostring(s or ""):gsub("%c", " "):gsub('"', "'"):gsub("[%.;%*,\\|{}&%$%?~]", "")
-  s = s:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-  if #s > 120 then s = s:sub(1, 120) end
-  return s
-end
-
 local function esc(s)
   return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"):gsub('"', "&quot;"))
 end
 
+-- Sekunden und Cue-Nummern auf Tausendstel, wie MA sie speichert
+local function milli(x) return math.floor(x * 1000 + 0.5) end
+
 -- 3723.5 → "1h02m03.500", 83.25 → "1m23.250", 4.1 → "4.100"
 local function ma_time(t)
-  local ms = math.floor(t * 1000 + 0.5)
+  local ms = milli(t)
   local h = ms // 3600000
   local m = (ms // 60000) % 60
   local s = (ms % 60000) / 1000
@@ -434,7 +533,9 @@ local function ma_time(t)
   return string.format("%.3f", s)
 end
 
--- "3h00m00:00", "58m00.00", "1m07.917", "-59m29:07", "12.5" → Sekunden (":ff" = Frames, 25 fps angenommen)
+-- "3h00m00:00", "58m00.00", "1m07.917", "-59m29:07", "12.5" → Sekunden.
+-- ":ff" sind Frames: MA meldet OffsetTCSlot so, die Bildrate der Show liest das Plugin aber nicht. Gerechnet wird mit
+-- 25 fps. Der Fehler bleibt unter 0,2 s (30 fps, Frame 29) und damit unter SHIFT_MIN (time_shift).
 local function parse_ma_time(s)
   s = tostring(s or ""):gsub("%s", "")
   local sign = 1
@@ -459,7 +560,8 @@ local RT_ATTRS = 'Type="Key" Source="Original" UserProfile="0" User="0" Status="
   .. 'IssuedByTimecode="0" FromLocalHardwareFader="1" IgnoreExecXFade="0" IsExecXFade="0" ExecToken="%s"'
 
 local function xml_doc(body)
-  -- der Import verlangt eine DataVersion
+  -- Der Import verlangt eine DataVersion: die der laufenden MA. Der feste Wert ist nur ein Rückfall, falls Version()
+  -- nichts Lesbares liefert (nie beobachtet); MA importiert Dateien älterer Versionen.
   local x = { '<?xml version="1.0" encoding="UTF-8"?>', string.format('<GMA3 DataVersion="%s">', ma_version() or "2.3.1.1") }
   body(function(s) x[#x + 1] = s end)
   x[#x + 1] = '</GMA3>'
@@ -497,22 +599,41 @@ local function macro_xml(name, command)
   end)
 end
 
-local file_counter = 0
+-- XML über eine Datei im MA-Temp-Ordner in obj importieren. true oder false, Grund.
+local IMPORT_FILE = "reapersync_import.xml"
 local function import_xml(obj, text)
   local dir = GetPath("temp", true)
-  file_counter = file_counter + 1
-  local file = string.format("reapersync_%d.xml", file_counter % 50)
-  local fh = io.open(dir .. GetPathSeparator() .. file, "w")
-  if not fh then return false end
+  local path = dir .. GetPathSeparator() .. IMPORT_FILE
+  local fh, e = io.open(path, "w")
+  if not fh then return false, tostring(e) end
   fh:write(text)
   fh:close()
-  local ok, r = pcall(function() return obj:Import(dir, file) end)
-  return ok and r
+  local ok, r = pcall(function() return obj:Import(dir, IMPORT_FILE) end)
+  os.remove(path)
+  if not ok then return false, tostring(r) end
+  if r == false then return false, "Import abgelehnt" end
+  return true
 end
 
--- Kurz an MA abgeben (geht nur im Coroutine des Plugins). Gemessen: neue Tracks ohne diese Pause bleiben
--- beim Befüllen zufällig leer (siehe write_jobs).
+-- Kurz an MA abgeben. Im Server läuft das Plugin in einem Coroutine; apply lässt sich auch direkt aufrufen
+-- (Lua-Befehl in MA, Tests), dann ohne Pause.
 local function settle(t) if coroutine.isyieldable() then coroutine.yield(t) end end
+
+-- Versucht try(item) für jedes Element: sofort, dann nach 0,1 / 0,2 / 0,3 s für die, die noch scheitern.
+-- Gibt die Elemente zurück, die auch dann scheitern. Gemessen (onPC 2.5): neu angelegte Tracks bleiben ohne Pause
+-- zufällig leer. Beobachtet (Konsole im Netzwerk, Plugin 4.0.0): MA verweigert ein Set direkt nach einem Import
+-- mit "Cannot get ownership for ...".
+local function retry_each(items, try)
+  local open = items
+  for attempt = 0, 3 do
+    if #open == 0 then break end
+    if attempt > 0 then settle(0.1 * attempt) end
+    local again = {}
+    for _, it in ipairs(open) do if not try(it) then again[#again + 1] = it end end
+    open = again
+  end
+  return open
+end
 
 ---------------------------------------------------------------------------
 -- Show-Objekte
@@ -545,6 +666,20 @@ local function get_prop(obj, k)
   return nil
 end
 
+-- Gleicher Text, abgesehen von Leerraum und Zeilenenden
+local function same_text(a, b) return PROTOCOL.clean(a) == PROTOCOL.clean(b) end
+
+-- Setzt die Notiz und prüft danach ihre Bedeutung: means(gelesene Notiz) sagt, ob sie das Gewünschte trägt.
+-- Speichert MA Leerraum oder Zeilenenden anders, ist das kein Fehler.
+local function set_note(obj, note, means, what, rep)
+  if get_prop(obj, "Note") == note then return true end
+  pcall(function() obj:Set("Note", note) end)
+  local got = get_prop(obj, "Note")
+  if type(got) == "string" and means(got) then return true end
+  rep.warn(string.format("%s: Notiz ließ sich nicht setzen", what))
+  return false
+end
+
 -- Pool-Objekte haben eine Nummer, einen Standardnamen ("Sequence 12") und werden über "Label" benannt
 local POOL_CLASS = { Sequence = true, Timecode = true }
 
@@ -573,45 +708,74 @@ local function target_addr(track)
 end
 
 ---------------------------------------------------------------------------
+-- Migration für Shows von vor 3.0 (einzige Stelle im Plugin). Damals trugen Tracks nur die Notiz "ReaperSync",
+-- ohne Projekt-ID, und Bump-Sequenzen hießen nur nach der Note.
+--   * claim ersetzt die alte Track-Notiz durch die Besitz-Notiz.
+--   * is_ours zählt einen solchen Track nie: er kann von jedem Projekt stammen und wird nie automatisch geleert.
+--   * Der Notenname (bump.note, Reaper sendet ihn mit) gilt als früher vom Plugin vergebener Name (manage_name).
+---------------------------------------------------------------------------
+
+local LEGACY = { TRACK_NOTE = "ReaperSync" }
+function LEGACY.track_note(note) if note == LEGACY.TRACK_NOTE then return "" end return note end
+function LEGACY.bump_name(b) return b.note end
+
+---------------------------------------------------------------------------
 -- Besitz: Notiz "[ReaperSync:<Projekt-ID>|<Projektname>|<zuletzt vergebener Name>|<Tag>]"
 -- an Timecode, Sequenzen und Tracks. Eigener Text in der Notiz bleibt erhalten.
 ---------------------------------------------------------------------------
 
 local OWNER_PAT = "%[ReaperSync:([^|%]]*)|?([^|%]]*)|?([^|%]]*)|?([^%]]*)%]"
+local OWNER_FIELDS = { "id", "project", "name", "tag" }
 
 local function owner_text(v) return (tostring(v or ""):gsub("[%]|%c]", " ")) end
 
--- {id, project, name, tag} oder nil
-local function owner_of(obj)
-  local note = get_prop(obj, "Note")
+-- Besitz aus einem Notiztext: {id, project, name, tag} oder nil
+local function owner_in(note)
   if type(note) ~= "string" then return nil end
   local id, project, name, tag = note:match(OWNER_PAT)
-  if id and id ~= "" then return { id = id, project = project, name = name, tag = tag or "" } end
+  if id and id ~= "" then return { id = id, project = project, name = name, tag = tag } end
   return nil
 end
 
--- Schreibt den Besitz; gibt true zurück, wenn sich Projekt oder Projektname geändert haben
-local function claim(obj, project, name, tag)
+local function owner_of(obj) return owner_in(get_prop(obj, "Note")) end
+
+-- Eigener Text des Users: die Notiz ohne Besitz-Notiz
+local function user_text(note) return (note:gsub("\n?" .. OWNER_PAT, ""):gsub("^%s+", "")) end
+
+local function owner_mark(project, name, tag)
+  local fields = { owner_text(project.id), owner_text(project.name), owner_text(name) }
+  if tag and tag ~= "" then fields[4] = owner_text(tag) end
+  return "[ReaperSync:" .. table.concat(fields, "|") .. "]"
+end
+
+-- Schreibt den Besitz; der eigene Text des Users bleibt davor stehen. Geprüft wird die Bedeutung: derselbe Besitz
+-- (owner_in) und derselbe eigene Text. Gibt true zurück, wenn sich Projekt oder Projektname geändert haben.
+local function claim(obj, project, name, tag, rep)
   local before = owner_of(obj)
   local note = get_prop(obj, "Note")
-  note = type(note) == "string" and note or ""
-  if note == LEGACY_TRACK_NOTE then note = "" end
-  note = note:gsub("\n?" .. OWNER_PAT, ""):gsub("^%s+", "")
-  local mark = string.format("[ReaperSync:%s|%s|%s]", owner_text(project.id), owner_text(project.name), owner_text(name))
-  if tag and tag ~= "" then mark = mark:sub(1, -2) .. "|" .. owner_text(tag) .. "]" end
-  pcall(function() obj:Set("Note", note ~= "" and (note .. "\n" .. mark) or mark) end)
+  local user = user_text(LEGACY.track_note(type(note) == "string" and note or ""))
+  local mark = owner_mark(project, name, tag)
+  local want = owner_in(mark)
+  local function means(got)
+    local o = owner_in(got)
+    if not (o and same_text(user_text(got), user)) then return false end
+    for _, k in ipairs(OWNER_FIELDS) do if not same_text(o[k], want[k]) then return false end end
+    return true
+  end
+  set_note(obj, user ~= "" and (user .. "\n" .. mark) or mark, means, string.format("%s %s", class_of(obj), tostring(obj.no or obj.name)), rep)
   return not before or before.id ~= project.id or before.project ~= owner_text(project.name)
 end
 
 ---------------------------------------------------------------------------
 -- Namen: ein von Hand vergebener Name bleibt. Geändert wird nur ein MA-Standardname ("Sequence 12"; bei
--- Pool-Objekten), der zuletzt vom Plugin vergebene Name, legacy oder alles bei force.
+-- Pool-Objekten), der zuletzt vom Plugin vergebene Name (Besitz-Notiz), earlier (ein früher vom Plugin vergebener
+-- Name, der nicht in der Notiz steht: Notenname vor 3.0 (Migration), Sequenzname beim Track) oder alles bei force.
 -- Gibt den Namen zurück, den das Plugin ab jetzt verwaltet ("" = von Hand benannt).
 ---------------------------------------------------------------------------
 
-local function manage_name(obj, desired, force, legacy, rep)
+local function manage_name(obj, desired, force, earlier, rep)
   local cur = tostring(obj.name or "")
-  desired = ma_name(desired)
+  desired = PROTOCOL.ma_name(desired)
   if desired == "" then return "" end
   if cur == desired then return desired end
   -- MA hat den Namen schon eindeutig gemacht: nicht bei jedem Sync erneut versuchen
@@ -622,8 +786,8 @@ local function manage_name(obj, desired, force, legacy, rep)
   local pool_object = POOL_CLASS[cls] == true
   local default = pool_object and (cur == "" or cur:match("^" .. cls .. " %d+$") ~= nil)
   local managed = o and o.name ~= "" and (owner_text(cur) == o.name or uniquified(cur, o.name))
-  local was_legacy = legacy and ma_name(legacy) == cur
-  if not (force or default or managed or was_legacy) then return "" end
+  local was_earlier = earlier and PROTOCOL.ma_name(earlier) == cur
+  if not (force or default or managed or was_earlier) then return "" end
   rename(obj, desired)
   local got = tostring(obj.name)
   if got == desired then
@@ -689,13 +853,15 @@ local function get_sequence(no, rep)
   return seq, seq ~= nil
 end
 
--- Name, Tag (nur Sequenzen) und Besitz eines Pool-Objekts des Projekts. Gibt den Namen vor diesem Sync zurück.
-local function claim_object(obj, desired, created, legacy, ctx, tag)
+-- Name, Tag (nur Sequenzen: tag ~= nil) und Besitz eines Pool-Objekts des Projekts. force = jeden Namen neu setzen
+-- (doc.force_names oder gerade angelegt). Gibt den Namen vor diesem Sync zurück.
+local function claim_object(obj, desired, earlier, tag, project, force, rep)
   local old = obj.name
   local before = owner_of(obj)
-  local managed = manage_name(obj, desired, ctx.force_names or created, legacy, ctx.rep)
-  if tag and sync_tag(obj, tag, before and before.tag or "", ctx.rep) then ctx.rep.tagged = ctx.rep.tagged + 1 end
-  if claim(obj, ctx.project, managed, tag) or created or obj.name ~= old then ctx.rep.lists_changed = true end
+  local managed = manage_name(obj, desired, force, earlier, rep)
+  if tag and sync_tag(obj, tag, before and before.tag or "", rep) then rep.tagged = rep.tagged + 1 end
+  -- neu angelegt: noch ohne Besitz, claim meldet die Änderung
+  if claim(obj, project, managed, tag, rep) or obj.name ~= old then rep.lists_changed = true end
   return old
 end
 
@@ -709,33 +875,63 @@ local function cue_no(c) -- MA speichert die Cue-Nummer ×1000; nil für OffCue
   return nil
 end
 
-local function fmt_cue(n) return (string.format("%.3f", n):gsub("0+$", ""):gsub("%.$", "")) end
+-- Zahl ohne überflüssige Nullen: 4 → "4", 4.1 → "4.1", 1.5 → "1.5" (Cue-Nummern und Sekunden in MA-Befehlen)
+local function fmt_num(n) return (string.format("%.3f", n):gsub("0+$", ""):gsub("%.$", "")) end
 
--- Cue-Nummern auf Tausendstel, wie MA sie speichert
-local function milli(x) return math.floor(x * 1000 + 0.5) end
-
+-- Die erste Zeile der Cue-Notiz "RS:<Marker-ID>[ F<Fade>][ D<Delay>]" verknüpft einen Main-Cue mit seinem Marker und
+-- hält die zuletzt geschriebenen Zeiten (PROTOCOL.time_state); der Follow-Cue trägt "RS:<Marker-ID>+F".
+-- Alles nach der ersten Zeile ist Text des Users. Das Plugin liest ihn nicht und schreibt ihn unverändert zurück.
+-- Link: {id=Marker-ID, follow=true|nil, base={[tk.short]=Sekunden}, rest=Text ab dem ersten Zeilenende}
+-- (tk aus PROTOCOL.TIMES)
 local FOLLOW_SUFFIX = "+F"
 
-local function fmt_sec(x) return (string.format("%.3f", x):gsub("0+$", ""):gsub("%.$", "")) end
+local function new_link(id, follow) return { id = id, follow = follow or nil, base = {}, rest = "" } end
 
--- Cue-Notiz "RS:<Marker-ID>[ F<Fade>][ D<Delay>]" (Follow-Cue: "RS:<Marker-ID>+F"). Sie verknüpft den Cue mit dem
--- Marker und hält die zuletzt geschriebenen Zeiten in Sekunden (PROTOCOL.time_action). {id=, f=, d=} oder nil.
-local function cue_link(c)
-  local note = get_prop(c, "Note")
+-- Link aus einem Notiztext oder nil. Nur die erste Zeile zählt.
+local function link_in(note)
   if type(note) ~= "string" or note:sub(1, #CUE_PREFIX) ~= CUE_PREFIX then return nil end
-  local id = note:match("^%S+", #CUE_PREFIX + 1)
-  if not id then return nil end
-  return { id = id, f = tonumber(note:match(" F([%d%.]+)")), d = tonumber(note:match(" D([%d%.]+)")) }
+  local head = note:match("^[^\r\n]*")
+  local key = head:match("^%S+", #CUE_PREFIX + 1)
+  if not key then return nil end
+  local follow = key:sub(-#FOLLOW_SUFFIX) == FOLLOW_SUFFIX
+  local link = new_link(follow and key:sub(1, -#FOLLOW_SUFFIX - 1) or key, follow)
+  for _, tk in ipairs(PROTOCOL.TIMES) do link.base[tk.short] = tonumber(head:match(" " .. tk.short:upper() .. "([%d%.]+)")) end
+  link.rest = note:sub(#head + 1)
+  return link
 end
 
-local function link_note(id, base)
-  return CUE_PREFIX .. id .. (base.f and (" F" .. fmt_sec(base.f)) or "") .. (base.d and (" D" .. fmt_sec(base.d)) or "")
+local function cue_link(c) return link_in(get_prop(c, "Note")) end
+
+local function link_note(link)
+  local parts = { CUE_PREFIX .. link.id .. (link.follow and FOLLOW_SUFFIX or "") }
+  for _, tk in ipairs(PROTOCOL.TIMES) do
+    local v = link.base[tk.short]
+    if v then parts[#parts + 1] = tk.short:upper() .. fmt_num(v) end
+  end
+  return table.concat(parts, " ") .. link.rest
 end
 
-local function cue_marker_id(c)
-  local link = cue_link(c)
-  return link and link.id
+-- Trägt die Notiz got denselben Link (Marker, Follow, zuletzt geschriebene Zeiten auf ms)?
+local function same_link(got, link)
+  if not (got and got.id == link.id and not got.follow == not link.follow) then return false end
+  for _, tk in ipairs(PROTOCOL.TIMES) do
+    local a, b = got.base[tk.short], link.base[tk.short]
+    if (a == nil) ~= (b == nil) or (a and milli(a) ~= milli(b)) then return false end
+  end
+  return true
 end
+
+-- Schreibt die Cue-Notiz zum Link; geprüft über link_in. Trägt die erste Zeile schon den Link, schreibt es nichts.
+local function set_link(c, link, rep)
+  local function means(got) return same_link(link_in(got), link) end
+  local cur = get_prop(c, "Note")
+  if type(cur) == "string" and means(cur) then return true end
+  return set_note(c, link_note(link), means, "Cue " .. fmt_num(cue_no(c)), rep)
+end
+
+-- Nach oben offen sucht choose_number höchstens so viele ganze Nummern ab. Frei ist spätestens die Nummer nach so
+-- vielen belegten, wie die Sequenz Cues hat; die Grenze schützt nur vor einer Endlosschleife.
+local OPEN_SEARCH = 10000
 
 -- freie Cue-Nummer zwischen lo und hi (hi = nil: offen nach oben)
 local function choose_number(lo, hi, taken)
@@ -744,13 +940,12 @@ local function choose_number(lo, hi, taken)
     while (not hi or c < hi - 1e-9) do
       if not taken[milli(c)] then return c end
       c = milli(c + step) / 1000
-      if step == 1 and hi == nil and c > lo + 10000 then break end
+      if step == 1 and hi == nil and c > lo + OPEN_SEARCH then break end
     end
   end
   return nil
 end
 
--- Follow-Cue direkt hinter dem Cue, frei und vor dem nächsten Cue
 local function follow_number(base, next_no, taken)
   for _, step in ipairs({ 0.1, 0.01, 0.001 }) do
     local c = milli(base + step) / 1000
@@ -759,92 +954,98 @@ local function follow_number(base, next_no, taken)
   return nil
 end
 
--- Cue-Zeiten in Sekunden (nil = unverändert), im Cue-Teil 0. "CueFade x" setzt CueInFade = x und CueOutFade =
--- "CueTiming" (Out folgt In); "CueDelay" ebenso (MA-Systemtest time_key_auto, an der Konsole bestätigt).
--- Gemessen in onPC 2.5.1.1: "Set … Property" übernimmt nur das erste Paar ("CueFade" 1 "CueDelay" 2 setzt nur das
--- Fade), und von zwei Befehlen mit ";" in einem Cmd nur einen. Darum ein Cmd je Zeit.
--- Je Zeit: In-Schlüssel, Out-Schlüssel, Kürzel in der Cue-Notiz, Befehl
-local TIMES = {
-  { what = "fade", i = "CueInFade", o = "CueOutFade", short = "f", cmd = "CueFade" },
-  { what = "delay", i = "CueInDelay", o = "CueOutDelay", short = "d", cmd = "CueDelay" },
+-- Cue-Zeiten im Cue-Teil 0, je Zeit aus PROTOCOL.TIMES: In, Out und der Befehl. "CueFade x" setzt CueInFade = x und
+-- CueOutFade = "CueTiming" (Out folgt In); "CueDelay" ebenso (MA-Systemtest time_key_auto, an der Konsole bestätigt).
+-- Gemessen in onPC 2.5.1.1 (Sequenz 950): "Set … Property" übernimmt nur das erste Paar ("CueFade" 0.7 "CueDelay"
+-- 0.3 setzt nur das Fade). Zwei vollständige Befehle mit ";" in einem Cmd setzen beide. Das Plugin schickt ein Cmd
+-- je Zeit: einfach und ebenso gemessen.
+local MA_TIME = {
+  f = { i = "CueInFade", o = "CueOutFade", cmd = "CueFade" },
+  d = { i = "CueInDelay", o = "CueOutDelay", cmd = "CueDelay" },
 }
 
 -- Wert aus dem Cue-Teil 0: Sekunden, "CueTiming", Name eines Timing-Masters oder nil
 local function cue_time(c, k)
-  local ok, part = pcall(function() return c:Ptr(1) end)
-  if not ok or not part then return nil end
-  local okv, v = pcall(function() return part[k] end)
-  if not okv or v == nil then v = get_prop(part, k) end
+  local ok, v = pcall(function() return c:Ptr(1)[k] end)
+  if not ok then return nil end
   return tonumber(v) or v
 end
 
-local function cue_fact(c, tk) return { i = cue_time(c, tk.i), o = cue_time(c, tk.o) } end
+-- Zeit tk (PROTOCOL.TIMES) eines Cues, wie MA sie hat: {i=In, o=Out}
+local function ma_fact(c, tk)
+  local mk = MA_TIME[tk.short]
+  return { i = cue_time(c, mk.i), o = cue_time(c, mk.o) }
+end
+
+-- Eintrag der Cue-Zeiten, wie Reaper ihn bekommt (PROTOCOL: times): {n=, f={i=, o=}, d={i=, o=}, b={f=, d=}|nil}
+local function cue_entry(c, link)
+  local e = { n = fmt_num(cue_no(c)) }
+  for _, tk in ipairs(PROTOCOL.TIMES) do e[tk.short] = ma_fact(c, tk) end
+  if next(link.base) then
+    e.b = {}
+    for _, tk in ipairs(PROTOCOL.TIMES) do e.b[tk.short] = link.base[tk.short] end
+  end
+  return e
+end
 
 local function cue_times_text(c)
-  local function v(k)
-    local x = cue_time(c, k)
-    if type(x) == "number" then return fmt_sec(x) end
+  local parts = {}
+  local function v(x)
+    if type(x) == "number" then return fmt_num(x) end
     if x == PROTOCOL.OUT_FOLLOWS_IN then return "wie In" end
     return x and tostring(x) or "?"
   end
-  return string.format("Fade %s/%s, Delay %s/%s", v("CueInFade"), v("CueOutFade"), v("CueInDelay"), v("CueOutDelay"))
+  for _, tk in ipairs(PROTOCOL.TIMES) do
+    local f = ma_fact(c, tk)
+    parts[#parts + 1] = string.format("%s %s/%s", tk.label, v(f.i), v(f.o))
+  end
+  return table.concat(parts, ", ")
 end
 
--- jobs: { {c=Cue, id=Marker-ID, fade=, delay=} }. Schreibt, was PROTOCOL.time_action verlangt: Eine in MA geänderte
--- Zeit bleibt stehen, außer force[Marker-ID]. Die geschriebenen Zeiten kommen in die Cue-Notiz.
--- Gibt die Zahl der Cues mit Befehl und die Zahl der Cues mit Änderung in MA zurück.
+-- jobs: { {c=Cue, link=cue_link, m=Marker} }, ein Job je Marker. Schreibt je Zeit, was PROTOCOL.time_state verlangt:
+-- nichts ohne Zeit aus Reaper; eine in MA geänderte Zeit bleibt stehen, außer force[Marker-ID]. Die geschriebenen
+-- Zeiten kommen in die Cue-Notiz.
+-- Gibt die Zahl der Cues mit Änderung in MA zurück.
 local function set_cue_times(seq, jobs, force, rep)
-  local sent, drifted = 0, 0
+  local drifted = 0
   for _, j in ipairs(jobs) do
-    local link = cue_link(j.c)
-    local base = { f = link.f, d = link.d }
-    local written, drift = {}, false
-    for _, tk in ipairs(TIMES) do
-      local want = j[tk.what]
-      local act = PROTOCOL.time_action(want, cue_fact(j.c, tk), base[tk.short], force[j.id])
+    local entry, base = cue_entry(j.c, j.link), j.link.base
+    local failed, drift = false, false
+    for _, tk in ipairs(PROTOCOL.TIMES) do
+      local want, act = j.m[tk.key], PROTOCOL.time_state(j.m, entry, tk, force[j.m.id])
       if act == "write" then
-        Cmd(string.format('Set Sequence %d Cue %s Property "%s" %s', seq.no, fmt_cue(cue_no(j.c)), tk.cmd, fmt_sec(want)))
-        written[#written + 1] = tk
+        Cmd(string.format('Set Sequence %d Cue %s Property "%s" %s', seq.no, fmt_num(cue_no(j.c)), MA_TIME[tk.short].cmd, fmt_num(want)))
+        if PROTOCOL.time_is(ma_fact(j.c, tk), want) then base[tk.short] = want else failed = true end
       elseif act == "drift" then
         drift = true
       elseif want ~= nil then
         base[tk.short] = want
       end
     end
-    if #written > 0 then
-      sent = sent + 1
-      local failed = false
-      for _, tk in ipairs(written) do
-        if PROTOCOL.time_is(cue_fact(j.c, tk), j[tk.what]) then base[tk.short] = j[tk.what] else failed = true end
-      end
-      if failed then
-        rep.warn(string.format("Cue %s: Fade/Delay ließ sich nicht setzen (MA meldet %s)", fmt_cue(cue_no(j.c)), cue_times_text(j.c)))
-      end
+    if failed then
+      rep.warn(string.format("Cue %s: Fade/Delay ließ sich nicht setzen (MA meldet %s)", fmt_num(cue_no(j.c)), cue_times_text(j.c)))
     end
     if drift then drifted = drifted + 1 end
-    local note = link_note(link.id, base)
-    if note ~= get_prop(j.c, "Note") then pcall(function() j.c:Set("Note", note) end) end
+    set_link(j.c, j.link, rep)
   end
-  return sent, drifted
+  return drifted
 end
 
--- Cues der Main-Sequenz je Marker-ID: {n="4", fn="4.1" (Follow-Cue), f={i=, o=}, d={i=, o=}, b={f=, d=}}
--- (b = zuletzt geschriebene Zeiten). Grundlage für Cue-Spalte und Abgleich in Reaper.
+-- Cues der Main-Sequenz je Marker-ID (PROTOCOL: times). Grundlage für Cue-Spalte und Abgleich in Reaper.
 local function cue_facts(seq)
   local out = {}
   for _, c in ipairs(children_of(seq, "Cue")) do
-    local n, link = cue_no(c), cue_link(c)
-    if n and link then
-      local follow = link.id:sub(-#FOLLOW_SUFFIX) == FOLLOW_SUFFIX
-      local id = follow and link.id:sub(1, -#FOLLOW_SUFFIX - 1) or link.id
-      local e = out[id] or {}
-      out[id] = e
-      if follow then
-        e.fn = fmt_cue(n)
+    local link = cue_no(c) and cue_link(c)
+    if link then
+      local e = out[link.id] or {}
+      if link.follow then
+        e.fn = fmt_num(cue_no(c))
       else
-        e.n, e.f, e.d = fmt_cue(n), cue_fact(c, TIMES[1]), cue_fact(c, TIMES[2])
-        e.b = (link.f or link.d) and { f = link.f, d = link.d } or nil
+        local fn = e.fn
+        e = cue_entry(c, link)
+        e.fn = fn
       end
+      out[link.id] = e
     end
   end
   return out
@@ -857,43 +1058,47 @@ local function set_follow_trigger(c)
 end
 
 -- Ein Cue pro Marker (Follow-Cue für "Name++"), mit Fade und Delay des Markers (nil = unverändert).
--- Gibt cues[i], unfollowed[id], Zählung zurück.
 -- Cues, deren Marker es nicht mehr gibt, bleiben stehen: sie könnten programmiert sein.
 -- Hat ein Marker kein "++" mehr, bleibt sein Follow-Cue ebenso stehen und steht in unfollowed[Marker-ID]
 -- (Cue-Nummer); Reaper fragt dann nach. Steht die Marker-ID in drop, wird der Follow-Cue gelöscht.
 -- force[Marker-ID]: Fade und Delay auch dann schreiben, wenn sie in MA geändert wurden (set_cue_times).
+-- Rückgabe: {cues = {[i] = Cue je Marker}, unfollowed = {[Marker-ID] = Cue-Nummer}, deleted = {Cue-Nummer}, drifted = n}
 local function sync_main_cues(seq, markers, drop, force, rep)
-  local by_id, taken, max_no = {}, {}, 0
+  local main_of, follow_of, taken, max_no = {}, {}, {}, 0
   for _, c in ipairs(children_of(seq, "Cue")) do
     local n = cue_no(c)
     if n then
       taken[milli(n)] = true
       if n > max_no then max_no = n end
-      local id = cue_marker_id(c)
-      if id then by_id[id] = c end
+      local link = cue_link(c)
+      if link then (link.follow and follow_of or main_of)[link.id] = { c = c, link = link } end
     end
   end
 
-  local function label(c, name) Cmd(string.format('Label Sequence %d Cue %s "%s"', seq.no, fmt_cue(cue_no(c)), name)) end
-  local function insert_cue(no, note, name)
+  -- name ist schon wie MA ihn speichert (PROTOCOL.ma_name); MA darf Leerraum anders halten
+  local function labelled(c, name) return PROTOCOL.ma_name(c.name) == name end
+  local function label(c, name)
+    Cmd(string.format('Label Sequence %d Cue %s "%s"', seq.no, fmt_num(cue_no(c)), name))
+    if not labelled(c, name) then rep.warn(string.format('Cue %s: Name "%s" nicht übernommen', fmt_num(cue_no(c)), name)) end
+  end
+  local function insert_cue(no, link, name)
     local idx
     for i, cc in ipairs(seq:Children()) do
       local n = cue_no(cc)
       if n and n > no then idx = i; break end
     end
     local c = idx and seq:Insert(idx) or seq:Append("Cue")
-    c:Set("No", fmt_cue(no))
+    c:Set("No", fmt_num(no))
     local got = cue_no(c)
-    if not got then error(string.format("Sequenz %d: Cue %s ließ sich nicht anlegen", seq.no, fmt_cue(no))) end
+    if not got then error(string.format("Sequenz %d: Cue %s ließ sich nicht anlegen", seq.no, fmt_num(no))) end
     if milli(got) ~= milli(no) then
-      rep.warn(string.format("Cue %s ließ sich nicht setzen (bekam %s)", fmt_cue(no), fmt_cue(got)))
+      rep.warn(string.format("Cue %s ließ sich nicht setzen (bekam %s)", fmt_num(no), fmt_num(got)))
     end
     taken[milli(got)] = true
     if got > max_no then max_no = got end
-    c:Set("Note", CUE_PREFIX .. note)
+    set_link(c, link, rep)
     label(c, name)
-    by_id[note] = c
-    return c
+    return { c = c, link = link }
   end
   local function next_cue_after(no)
     local best
@@ -904,88 +1109,82 @@ local function sync_main_cues(seq, markers, drop, force, rep)
     return best
   end
 
-  local cues, unfollowed, timing = {}, {}, {}
-  local count = { created = 0, renamed = 0, orphaned = 0, timed = 0, drifted = 0, deleted = {} }
+  local out = { cues = {}, unfollowed = {}, deleted = {} }
   -- zuerst löschen: die Nummer ist danach frei für neue Cues
   for _, m in ipairs(markers) do
-    local fid = m.id .. FOLLOW_SUFFIX
-    local fc = by_id[fid]
-    if fc and not m.follow and drop[m.id] then
-      local no = cue_no(fc)
-      Cmd(string.format("Delete Sequence %d Cue %s /NC", seq.no, fmt_cue(no)))
+    local f = follow_of[m.id]
+    if f and not m.follow and drop[m.id] then
+      local no = cue_no(f.c)
+      Cmd(string.format("Delete Sequence %d Cue %s /NC", seq.no, fmt_num(no)))
       local still = false
-      for _, c in ipairs(children_of(seq, "Cue")) do if cue_marker_id(c) == fid then still = true end end
+      for _, c in ipairs(children_of(seq, "Cue")) do
+        local l = cue_link(c)
+        if l and l.follow and l.id == m.id then still = true end
+      end
       if still then
-        rep.warn(string.format("Follow-Cue %s ließ sich nicht löschen", fmt_cue(no)))
+        rep.warn(string.format("Follow-Cue %s ließ sich nicht löschen", fmt_num(no)))
       else
-        by_id[fid], taken[milli(no)] = nil, nil
-        count.deleted[#count.deleted + 1] = fmt_cue(no)
+        follow_of[m.id], taken[milli(no)] = nil, nil
+        out.deleted[#out.deleted + 1] = fmt_num(no)
       end
     end
   end
 
-  local prev = 0
+  local prev, timing = 0, {}
   for k, m in ipairs(markers) do
-    local name = ma_name(m.name)
-    local c = by_id[m.id]
-    if c then
-      if c.name ~= name then label(c, name); count.renamed = count.renamed + 1 end
+    local name = PROTOCOL.ma_name(m.name)
+    local main = main_of[m.id]
+    if main then
+      if not labelled(main.c, name) then label(main.c, name) end
     else
       local hi
       for j = k + 1, #markers do
-        local cj = by_id[markers[j].id]
-        if cj then hi = cue_no(cj); break end
+        local mj = main_of[markers[j].id]
+        if mj then hi = cue_no(mj.c); break end
       end
       local no = (hi == nil or hi > prev) and choose_number(prev, hi, taken) or nil
-      c = insert_cue(no or choose_number(max_no, nil, taken), m.id, name)
-      count.created = count.created + 1
+      main = insert_cue(no or choose_number(max_no, nil, taken), new_link(m.id), name)
+      main_of[m.id] = main
     end
+    local c = main.c
     prev = math.max(prev, cue_no(c))
-    cues[k] = c
-    if m.fade or m.delay then timing[#timing + 1] = { c = c, id = m.id, fade = m.fade, delay = m.delay } end
+    out.cues[k] = c
+    timing[k] = { c = c, link = main.link, m = m }
 
+    local f = follow_of[m.id]
     if m.follow then
-      local fid, fname = m.id .. FOLLOW_SUFFIX, "++" .. name
-      local fc = by_id[fid]
-      if fc then
-        if fc.name ~= fname then label(fc, fname); count.renamed = count.renamed + 1 end
+      local fname = "++" .. name
+      if f then
+        if not labelled(f.c, fname) then label(f.c, fname) end
       else
         local fno = follow_number(cue_no(c), next_cue_after(cue_no(c)), taken)
         if fno then
-          fc = insert_cue(fno, fid, fname)
-          count.created = count.created + 1
+          f = insert_cue(fno, new_link(m.id, true), fname)
+          follow_of[m.id] = f
         else
-          rep.warn(string.format("Kein Platz für Follow-Cue nach Cue %s (\"%s\")", fmt_cue(cue_no(c)), m.name))
+          rep.warn(string.format("Kein Platz für Follow-Cue nach Cue %s (\"%s\")", fmt_num(cue_no(c)), m.name))
         end
       end
-      if fc then
-        if not set_follow_trigger(fc) then
-          rep.warn(string.format("Cue %s: Trigger Follow ließ sich nicht setzen", fmt_cue(cue_no(fc))))
+      if f then
+        if not set_follow_trigger(f.c) then
+          rep.warn(string.format("Cue %s: Trigger Follow ließ sich nicht setzen", fmt_num(cue_no(f.c))))
         end
-        prev = math.max(prev, cue_no(fc))
+        prev = math.max(prev, cue_no(f.c))
       end
-    elseif by_id[m.id .. FOLLOW_SUFFIX] then
-      unfollowed[m.id] = fmt_cue(cue_no(by_id[m.id .. FOLLOW_SUFFIX]))
+    elseif f then
+      out.unfollowed[m.id] = fmt_num(cue_no(f.c))
     end
   end
 
-  count.timed, count.drifted = set_cue_times(seq, timing, force, rep)
-
-  local live = {}
-  for _, m in ipairs(markers) do
-    live[m.id] = true
-    if m.follow then live[m.id .. FOLLOW_SUFFIX] = true end
-  end
-  for id in pairs(by_id) do if not live[id] then count.orphaned = count.orphaned + 1 end end
-  return cues, unfollowed, count
+  out.drifted = set_cue_times(seq, timing, force, rep)
+  return out
 end
 
 ---------------------------------------------------------------------------
 -- Tracks und Events
 ---------------------------------------------------------------------------
 
--- Nur die Projekt-ID zählt: Tracks älterer Versionen (Notiz "ReaperSync") können von jedem Projekt
--- stammen und werden deshalb nie automatisch geleert
+-- Nur die Projekt-ID zählt (Tracks von vor 3.0: Abschnitt Migration)
 local function is_ours(track, project)
   local o = owner_of(track)
   return o ~= nil and o.id == project.id
@@ -1042,7 +1241,7 @@ local function sequence_target(seq)
   return string.format("ShowData.DataPools.%s.Sequences.%s", dp.name, seq.name)
 end
 
--- Neuer Track in der Gruppe "Reaper"; leere Standard-Tracks von MA (ohne Ziel und Events) zuerst nutzen
+-- Leere Standard-Tracks von MA (ohne Ziel und Events) zuerst nutzen
 local function new_track(ctx, seq)
   local group = ctx.group
   if not group then
@@ -1058,16 +1257,15 @@ local function new_track(ctx, seq)
     if not track and not target_addr(t) and count_events(t) == 0 and not owner_of(t) then track = t end
   end
   track = track or group:Append("Track")
-  import_xml(track, track_xml(seq.name, sequence_target(seq)))
+  local _, why = import_xml(track, track_xml(seq.name, sequence_target(seq)))
   -- Der Pfad im XML hängt am Namen; passt er nicht (Sonderzeichen), Ziel direkt setzen
   if target_addr(track) ~= seq:Addr() then pcall(function() track:Set("Target", seq) end) end
   if target_addr(track) ~= seq:Addr() then
-    ctx.rep.warn(string.format("Track für Sequenz %d: Ziel ließ sich nicht setzen", seq.no))
+    ctx.rep.warn(string.format("Track für Sequenz %d: Ziel ließ sich nicht setzen%s", seq.no, why and (" (" .. why .. ")") or ""))
   end
   return track
 end
 
--- Der Track-Name folgt dem Sequenznamen
 local function ensure_track(ctx, seq, old_seq_name)
   local track = ctx.by_target[seq:Addr()]
   local created = track == nil
@@ -1079,75 +1277,62 @@ local function ensure_track(ctx, seq, old_seq_name)
     ctx.filled = ctx.filled + 1
   end
   local managed = manage_name(track, seq.name, created, old_seq_name, ctx.rep)
-  claim(track, ctx.project, managed)
+  claim(track, ctx.doc.project, managed, nil, ctx.rep)
   ctx.touched[track:Addr()] = true
   return track
 end
 
 local function fill_events(track, events)
   clear_cmd_events(track)
-  import_xml(first_cmd_subtrack(track), subtrack_xml(events))
-  return count_events(track) == #events
+  local _, why = import_xml(first_cmd_subtrack(track), subtrack_xml(events))
+  return count_events(track) == #events, why
 end
 
--- Cue-Destination der Events mit dest. Der Import löst Cue-Namen nicht auf, darum Set nach dem Import.
--- Beobachtet (Konsole im Netzwerk, Plugin 4.0.0): MA lehnte Set direkt nach dem Import mit
--- "Cannot get ownership for ..." ab. Darum wie beim Befüllen bis zu drei weitere Versuche mit längerer Pause.
-local function set_destinations(ctx, jobs)
-  local open = {}
+-- Cue-Destination der Events mit dest. Der Import löst Cue-Namen nicht auf, darum Set nach dem Import (retry_each).
+local function set_destinations(jobs, rep)
+  local open, want = {}, {}
   for _, j in ipairs(jobs) do
     local evs = cmd_events(j.track)
     for k, e in ipairs(j.events) do
-      if e.dest then open[#open + 1] = { job = j, ev = evs[k], dest = e.dest } end
+      if e.dest then open[#open + 1] = { job = j, ev = evs[k], dest = e.dest }; want[j] = (want[j] or 0) + 1 end
     end
   end
-  local want, missed, why = {}, {}, {}
-  for _, o in ipairs(open) do want[o.job] = (want[o.job] or 0) + 1 end
-  for attempt = 0, 3 do
-    if #open == 0 then break end
-    if attempt > 0 then settle(0.1 * attempt) end
-    local again = {}
-    for _, o in ipairs(open) do
-      local ok, err = false, "Event fehlt"
-      if o.ev then ok, err = pcall(function() o.ev:Set("CueDestination", o.dest) end) end
-      if not ok then again[#again + 1] = o; why[o.job] = tostring(err) end
-    end
-    open = again
-  end
-  for _, o in ipairs(open) do missed[o.job] = (missed[o.job] or 0) + 1 end
+  local missed = retry_each(open, function(o)
+    local ok, why = false, "Event fehlt"
+    if o.ev then ok, why = pcall(function() o.ev:Set("CueDestination", o.dest) end) end
+    o.why = tostring(why)
+    return ok
+  end)
+  local miss, why = {}, {}
+  for _, o in ipairs(missed) do miss[o.job], why[o.job] = (miss[o.job] or 0) + 1, o.why end
   for _, j in ipairs(jobs) do
-    if missed[j] then
-      ctx.rep.warn(string.format("%s: Cue-Destination nur für %d von %d Events gesetzt (MA: %s)",
-        j.label, want[j] - missed[j], want[j], (why[j]:gsub("^.-:%d+: ", ""))))
+    if miss[j] then
+      rep.warn(string.format("%s: Cue-Destination nur für %d von %d Events gesetzt (MA: %s)",
+        j.label, want[j] - miss[j], want[j], (why[j]:gsub("^.-:%d+: ", ""))))
     end
   end
 end
 
 -- jobs: { {track=, events={ {t, trigger, on, dest?} }, label=} }; Events mit dest bekommen ihre Cue-Destination.
--- Die Ziele werden über die Reihenfolge zugeordnet: Events deshalb hier nach Zeit sortieren (stabil).
--- Gemessen (onPC 2.5): neu angelegte Tracks bleiben ohne Pause zufällig leer. Darum nach neuen Tracks eine
--- Pause und für Tracks mit falscher Event-Zahl bis zu drei Versuche mit längerer Pause.
-local function write_jobs(ctx, jobs)
+-- Die Ziele werden über die Reihenfolge zugeordnet: Events deshalb hier nach Zeit sortieren (stabil). MA behält bei
+-- gleicher Zeit die Import-Reihenfolge (cmd_events). Nach neuen Tracks (fresh) erst eine Pause (retry_each).
+local function write_jobs(jobs, fresh, rep)
   for _, j in ipairs(jobs) do
     local pos = {}
     for i, e in ipairs(j.events) do pos[e] = i end
     table.sort(j.events, function(a, b) if a.t ~= b.t then return a.t < b.t end return pos[a] < pos[b] end)
   end
-  if ctx.added > 0 then settle(0.1) end
-  local failed = jobs
-  for attempt = 0, 3 do
-    if #failed == 0 then break end
-    if attempt > 0 then settle(0.1 * attempt) end
-    local again = {}
-    for _, j in ipairs(failed) do
-      if not fill_events(j.track, j.events) then again[#again + 1] = j end
-    end
-    failed = again
-  end
+  if fresh then settle(0.1) end
+  local failed = retry_each(jobs, function(j)
+    local ok, why = fill_events(j.track, j.events)
+    j.why = why
+    return ok
+  end)
   for _, j in ipairs(failed) do
-    ctx.rep.warn(string.format("%s: %d von %d Events geschrieben", j.label, count_events(j.track), #j.events))
+    rep.warn(string.format("%s: %d von %d Events geschrieben%s", j.label, count_events(j.track), #j.events,
+      j.why and (" (MA: " .. j.why .. ")") or ""))
   end
-  set_destinations(ctx, jobs)
+  set_destinations(jobs, rep)
 end
 
 ---------------------------------------------------------------------------
@@ -1199,15 +1384,14 @@ local function find_conflicts(doc)
       for _, c in ipairs(children_of(seq, "Cue")) do
         if cue_no(c) then
           cues = cues + 1
-          local cid = cue_marker_id(c)
-          if cid and cid:sub(-#FOLLOW_SUFFIX) == FOLLOW_SUFFIX then cid = cid:sub(1, -#FOLLOW_SUFFIX - 1) end
-          if cid and mine[cid] then known = true end
+          local link = cue_link(c)
+          if link and mine[link.id] then known = true end
         end
       end
       if cues > 0 and not known then add("Sequenz", main_no, seq) end
     end
   end
-  for _, b in ipairs(doc.bumps or {}) do
+  for _, b in ipairs((PROTOCOL.bumps_of(doc))) do
     local bs = dp.Sequences[b.seq]
     local o = bs and owner_of(bs)
     if o and o.id ~= id then add("Sequenz", b.seq, bs, o) end
@@ -1225,10 +1409,14 @@ local function new_report()
   return rep
 end
 
+-- MA meldet eine gesetzte Zeit gerundet zurück (auf Hundertstel oder in Frames, siehe parse_ma_time); so viel
+-- Abweichung ist kein Fehler
+local SET_TIME_TOL = 0.05
+
 local function set_time(obj, key, label, t, rep)
   pcall(function() obj:Set(key, ma_time(t)) end)
   local got = get_prop(obj, key)
-  if math.abs(parse_ma_time(got) - t) > 0.05 then
+  if math.abs(parse_ma_time(got) - t) > SET_TIME_TOL then
     rep.warn(string.format("%s %s ließ sich nicht setzen (MA meldet %s)", label, ma_time(t), tostring(got)))
   end
 end
@@ -1236,8 +1424,8 @@ end
 -- Ein neuer Timecode entsteht über Store, damit MA die Store Preferences des Users übernimmt (Preferences and
 -- Timing → Timecodes: Auto Stop, Switch Off, Loop, Anzeige …). Darum kein XML-Import über den Timecode: MA ersetzt
 -- dabei das ganze Objekt, und jede nicht genannte Einstellung bekommt den MA-Grundwert (Konsole: Auto Stop an,
--- Switch Off „Playbacks Off"). Die TrackGroup legt new_track an.
-local function prepare_timecode(tcd, ctx)
+-- Switch Off „Playbacks Off"). Die TrackGroup legt new_track an. force_names: doc.force_names.
+local function prepare_timecode(tcd, project, force_names, rep)
   local dp = DataPool()
   local tc = dp.Timecodes[tcd.no]
   local created = false
@@ -1247,62 +1435,66 @@ local function prepare_timecode(tcd, ctx)
     if not tc then return nil end
     created = true
   end
-  claim_object(tc, tcd.name, created, nil, ctx)
-  if created and tcd.duration then set_time(tc, "Duration", "Duration", tcd.duration, ctx.rep) end
+  claim_object(tc, tcd.name, nil, nil, project, force_names or created, rep)
+  if created and tcd.duration then set_time(tc, "Duration", "Duration", tcd.duration, rep) end
 
   if tcd.slot then
     local want = SLOT_VALUE[tostring(tcd.slot)]
     pcall(function() tc:Set("TCSlot", want) end)
     local got = slot_label(get_prop(tc, "TCSlot"))
     if got ~= slot_label(want) then
-      ctx.rep.warn(string.format("TC-Slot %s ließ sich nicht setzen (MA meldet %s)", tostring(tcd.slot), got))
+      rep.warn(string.format("TC-Slot %s ließ sich nicht setzen (MA meldet %s)", tostring(tcd.slot), got))
     end
   end
   -- Ein neuer Timecode beginnt beim Projekt-Offset, sonst verschiebt time_shift alle Events
   local offset = tcd.slot_offset
   if offset == nil and created then offset = tcd.offset or 0 end
-  if offset then set_time(tc, "OffsetTCSlot", "Offset TC Slot", offset, ctx.rep) end
-  return tc, created
+  if offset then set_time(tc, "OffsetTCSlot", "Offset TC Slot", offset, rep) end
+  return tc
 end
+
+-- Kleinere Abweichungen des Offsets sind Rundung (Frames, parse_ma_time), kein Versatz
+local SHIFT_MIN = 0.5
 
 -- Der Offset des Timecodes gilt; Reaper-Zeiten werden bei Abweichung verschoben
 local function time_shift(tc, tcd, rep)
   local shift = (tcd.offset or 0) - parse_ma_time(get_prop(tc, "OffsetTCSlot"))
-  if math.abs(shift) < 0.5 then return 0 end
+  if math.abs(shift) < SHIFT_MIN then return 0 end
   rep.warn(string.format("Offset TC Slot weicht von Reaper ab, Events um %s verschoben", ma_time(math.abs(shift))))
   return shift
 end
 
-local function plan_main(mn, ctx, result)
+local function id_set(list)
+  local set = {}
+  for _, id in ipairs(list or {}) do set[id] = true end
+  return set
+end
+
+-- Main-Sequenz: Cues, Track-Job und was Reaper davon erfährt ({times, unfollowed, deleted, drifted})
+local function plan_main(mn, ctx)
+  local doc = ctx.doc
   local seq, created = get_sequence(mn.seq, ctx.rep)
   if not seq then return nil end
-  local old = claim_object(seq, mn.name, created, nil, ctx, ctx.tag)
+  local old = claim_object(seq, mn.name, nil, ctx.tag, doc.project, doc.force_names or created, ctx.rep)
   local markers = mn.markers or {}
-  local drop, force = {}, {}
-  for _, id in ipairs(ctx.drop_follow or {}) do drop[id] = true end
-  for _, id in ipairs(ctx.force_times or {}) do force[id] = true end
-  local cues, unfollowed, count = sync_main_cues(seq, markers, drop, force, ctx.rep)
-  if next(unfollowed) then result.unfollowed = unfollowed end
-  if #count.deleted > 0 then result.follow_deleted = count.deleted end
-  local trigger = mn.trigger or PROTOCOL.MAIN_TRIGGERS[1]
+  local r = sync_main_cues(seq, markers, id_set(doc.drop_follow), id_set(doc.force_times), ctx.rep)
   local events = {}
-  for i, m in ipairs(markers) do events[i] = { t = ctx.at(m.t), trigger = trigger, on = true, dest = cues[i] } end
-  result.times = { seq = seq.no, cues = cue_facts(seq) }
-  result.stats.main = { seq = seq.no, name = seq.name, markers = #markers, created = count.created, renamed = count.renamed,
-    orphaned = count.orphaned, deleted = #count.deleted, timed = count.timed, drifted = count.drifted }
-  return { track = ensure_track(ctx, seq, old), events = events, label = seq.name }
+  for i, m in ipairs(markers) do events[i] = { t = ctx.at(m.t), trigger = mn.trigger, on = true, dest = r.cues[i] } end
+  local job = { track = ensure_track(ctx, seq, old), events = events, label = seq.name }
+  return job, { times = { seq = seq.no, cues = cue_facts(seq) }, unfollowed = next(r.unfollowed) and r.unfollowed or nil,
+    deleted = r.deleted, drifted = r.drifted }
 end
 
 local function plan_bump(b, ctx)
   local seq, created = get_sequence(b.seq, ctx.rep)
   if not seq then return nil end
-  local old = claim_object(seq, b.name, created, b.note, ctx, ctx.tag)
+  local old = claim_object(seq, b.name, LEGACY.bump_name(b), ctx.tag, ctx.doc.project, ctx.doc.force_names or created, ctx.rep)
   local goto_cue
   if b.cue then
     for _, c in ipairs(children_of(seq, "Cue")) do
       if cue_no(c) and milli(cue_no(c)) == milli(b.cue) then goto_cue = c end
     end
-    if not goto_cue then ctx.rep.warn(string.format("Sequenz %d: Cue %s für Goto fehlt", seq.no, fmt_cue(b.cue))) end
+    if not goto_cue then ctx.rep.warn(string.format("Sequenz %d: Cue %s für Goto fehlt", seq.no, fmt_num(b.cue))) end
   end
   local events = {}
   for i, e in ipairs(b.ev or {}) do
@@ -1312,7 +1504,7 @@ local function plan_bump(b, ctx)
 end
 
 ---------------------------------------------------------------------------
--- Executors: Main und Bumps auf einer Page (Aufteilung: PROTOCOL.exec_layout)
+-- Executors: Main und Bumps auf einer Page (Aufteilung: PROTOCOL.exec_plan)
 -- Gemessen in onPC 2.5.1.1 (Test-Show, Page 99): "Store Page P" legt die Page an. ObjectList("Page P.N") ist leer
 -- oder liefert den Executor; Page:Children() liefert nur vorhandene Executors (no = Nummer). Object, Key, Width und
 -- Height lassen sich lesen und mit Set setzen. Assign über einen belegten Executor ersetzt das Objekt und behält
@@ -1369,15 +1561,17 @@ local function cell_owner(ex, project)
   return "foreign"
 end
 
+-- Set mit Prüfung; im Netzwerk kann MA den Besitz kurz verweigern (retry_each)
 local function set_exec(ex, key, value, where, rep)
-  local ok, err
-  for attempt = 0, 3 do
-    if attempt > 0 then settle(0.1 * attempt) end -- im Netzwerk kann MA den Besitz kurz verweigern (wie bei Cue-Zielen)
-    ok, err = pcall(function() ex:Set(key, value) end)
-    if same_value(get_prop(ex, key), value) then return true end
-  end
+  local why
+  local failed = retry_each({ ex }, function()
+    local ok, e = pcall(function() ex:Set(key, value) end)
+    why = not ok and tostring(e) or nil
+    return same_value(get_prop(ex, key), value)
+  end)
+  if #failed == 0 then return true end
   rep.warn(string.format("Executor %s: %s %s ließ sich nicht setzen (MA meldet %s%s)", where, key, tostring(value),
-    tostring(get_prop(ex, key)), ok and "" or (", " .. tostring(err))))
+    tostring(get_prop(ex, key)), why and (", " .. why) or ""))
   return false
 end
 
@@ -1392,23 +1586,16 @@ local function place_sequence(page_no, no, seq, rep)
 end
 
 -- Legt Main und Bumps auf die Page. Fremde Executors bleiben unangetastet (Hinweis). Executors dieses Projekts,
--- die im verwalteten Bereich (Main-Feld, 1xx ab dem Wing) nicht mehr gebraucht werden, werden gelöst.
+-- die im verwalteten Bereich (plan.managed) nicht mehr gebraucht werden, werden gelöst.
 -- Rückgabe: {page=, main=no|nil, bumps=n, first=, last=, skipped=n, released=n} oder nil
-local function assign_executors(doc, ctx)
-  local cfg, rep, project = doc.exec, ctx.rep, doc.project
-  local page_no = cfg.page
+local function assign_executors(doc, rep)
+  local plan, project = PROTOCOL.exec_plan(doc, doc.exec), doc.project
+  local page_no = plan.page
   local pages, seqs = DataPool().Pages, DataPool().Sequences
   if not pages[page_no] then pcall(Cmd, string.format("Store Page %d", page_no)) end
   local page = pages[page_no]
   if not page then rep.warn(string.format("Page %d ließ sich nicht anlegen", page_no)); return nil end
 
-  local main_seq = doc.main and seqs[doc.main.seq]
-  local bumps = {}
-  for _, b in ipairs(doc.bumps or {}) do
-    local s = seqs[b.seq]
-    if s and s ~= main_seq then bumps[#bumps + 1] = { seq = s, key = b.key and (KEY_FUNCTION[b.key] or b.key) } end
-  end
-  local layout = PROTOCOL.exec_layout(cfg.wing, #bumps)
   local cells = exec_cells(page)
   local done = { page = page_no, bumps = 0, skipped = 0, released = 0 }
   local wanted = {}
@@ -1421,43 +1608,49 @@ local function assign_executors(doc, ctx)
     return true
   end
 
-  if main_seq and not blocked(layout.main, "Main") then
-    local ex = place_sequence(page_no, layout.main, main_seq, rep)
+  local main_seq = plan.main and seqs[doc.main.seq]
+  if main_seq and not blocked(plan.main, "Main") then
+    local ex = place_sequence(page_no, plan.main, main_seq, rep)
     if ex then
-      wanted[layout.main], done.main = true, layout.main
-      local height = 2
-      if cell_owner(cells[layout.main_top], project) == "foreign" then
+      wanted[plan.main], done.main = true, plan.main
+      local height = PROTOCOL.MAIN_HEIGHT
+      if cell_owner(cells[plan.main_top], project) == "foreign" then
         height = 1
-        rep.warn(string.format("Executor %d.%d ist belegt - Main nur einfach hoch", page_no, layout.main_top))
+        rep.warn(string.format("Executor %d.%d ist belegt - Main nur einfach hoch", page_no, plan.main_top))
       end
-      if not same_value(get_prop(ex, "Height"), height) then set_exec(ex, "Height", height, page_no .. "." .. layout.main, rep) end
+      if not same_value(get_prop(ex, "Height"), height) then set_exec(ex, "Height", height, page_no .. "." .. plan.main, rep) end
     end
   end
-  for i, b in ipairs(bumps) do
-    local no = layout.bumps[i]
-    if not no then
-      rep.warn(string.format('Kein Executor mehr frei in der Reihe 1xx - Bump "%s" nicht zugewiesen', tostring(b.seq.name)))
-      done.skipped = done.skipped + 1
-    elseif not blocked(no, string.format('Bump "%s"', tostring(b.seq.name))) then
-      local ex = place_sequence(page_no, no, b.seq, rep)
-      if ex then
-        wanted[no] = true
-        done.bumps, done.first, done.last = done.bumps + 1, done.first or no, no
-        if b.key and not same_value(get_prop(ex, "Key"), b.key) then set_exec(ex, "Key", b.key, page_no .. "." .. no, rep) end
+  for _, pb in ipairs(plan.bumps) do
+    local s = seqs[pb.bump.seq]
+    if s then
+      local key = pb.bump.key and (KEY_FUNCTION[pb.bump.key] or pb.bump.key)
+      if not pb.no then
+        rep.warn(string.format('Kein Executor mehr frei in der Reihe 1xx - Bump "%s" nicht zugewiesen', tostring(s.name)))
+        done.skipped = done.skipped + 1
+      elseif not blocked(pb.no, string.format('Bump "%s"', tostring(s.name))) then
+        local ex = place_sequence(page_no, pb.no, s, rep)
+        if ex then
+          wanted[pb.no] = true
+          done.bumps, done.first, done.last = done.bumps + 1, done.first or pb.no, pb.no
+          if key and not same_value(get_prop(ex, "Key"), key) then set_exec(ex, "Key", key, page_no .. "." .. pb.no, rep) end
+        end
       end
     end
   end
 
-  local first_col = (cfg.wing - 1) * PROTOCOL.WING_COLUMNS + 1
   local release = {}
   for _, ex in ipairs(page:Children() or {}) do
     local no = math.tointeger(tonumber(ex.no))
-    local managed = no and ((no // 100 == 1 and no % 100 >= first_col) or no == layout.main)
-    if managed and not wanted[no] and cell_owner(ex, project) == "ours" then release[#release + 1] = no end
+    if no and plan.managed(no) and not wanted[no] and cell_owner(ex, project) == "ours" then release[#release + 1] = no end
   end
   for _, no in ipairs(release) do
     pcall(Cmd, string.format("Delete Page %d.%d /NC", page_no, no))
-    done.released = done.released + 1
+    if cell_owner(exec_at(page_no, no), project) == "ours" then
+      rep.warn(string.format("Executor %d.%d ließ sich nicht lösen", page_no, no))
+    else
+      done.released = done.released + 1
+    end
   end
   return done
 end
@@ -1487,62 +1680,55 @@ local function apply(doc)
   end
 
   local rep = new_report()
-  local ctx = { project = doc.project, tag = ma_name(doc.tag or ""), force_names = doc.force_names, rep = rep,
-    drop_follow = doc.drop_follow, force_times = doc.force_times, touched = {}, filled = 0, added = 0 }
   local tcd = doc.tc
-  local tc, tc_created = prepare_timecode(tcd, ctx)
+  local tc = prepare_timecode(tcd, doc.project, doc.force_names, rep)
   if not tc then return { ok = false, msg = string.format("Timecode %d konnte nicht angelegt werden", tcd.no) } end
   local shift = time_shift(tc, tcd, rep)
-  ctx.at = function(t) return math.max(0, t + shift) end
-  ctx.tc = tc
-  local ours
-  ctx.by_target, ours = track_index(tc, doc.project)
+  local by_target, ours = track_index(tc, doc.project)
+  -- Stand für Sequenzen und Tracks: at = Zeit aus Reaper → Zeit im Timecode, by_target = Track je Sequenz-Adresse,
+  -- touched = befüllte Tracks, filled/added = Zahl vorhandener/neuer Tracks, group = TrackGroup für neue (new_track)
+  local ctx = { doc = doc, rep = rep, tc = tc, tag = PROTOCOL.ma_name(doc.tag), at = function(t) return math.max(0, t + shift) end,
+    by_target = by_target, touched = {}, filled = 0, added = 0, group = nil }
 
-  local result = { ok = true, warnings = rep.warnings, stats = {} }
-  local jobs = {}
-  local main_no = doc.main and doc.main.seq
-  if doc.main then jobs[#jobs + 1] = plan_main(doc.main, ctx, result) end
-  for _, b in ipairs(doc.bumps or {}) do
-    if b.seq == main_no then
-      rep.warn(string.format("Sequenz %d ist die Main-Sequenz und kann nicht zusätzlich als Bump dienen", b.seq))
-    else
-      jobs[#jobs + 1] = plan_bump(b, ctx)
-    end
+  local jobs, main = {}, nil
+  if doc.main then
+    local job
+    job, main = plan_main(doc.main, ctx)
+    jobs[#jobs + 1] = job
   end
+  local bumps, on_main = PROTOCOL.bumps_of(doc)
+  for _, b in ipairs(on_main) do
+    rep.warn(string.format("Sequenz %d ist die Main-Sequenz und kann nicht zusätzlich als Bump dienen", b.seq))
+  end
+  for _, b in ipairs(bumps) do jobs[#jobs + 1] = plan_bump(b, ctx) end
 
-  write_jobs(ctx, jobs)
-  local execs = doc.exec and assign_executors(doc, ctx)
+  write_jobs(jobs, ctx.added > 0, rep)
+  local execs = doc.exec and assign_executors(doc, rep)
 
   -- der Track selbst bleibt stehen
-  local emptied = 0
   for _, t in ipairs(ours) do
-    if not ctx.touched[t:Addr()] and count_events(t) > 0 then clear_cmd_events(t); emptied = emptied + 1 end
+    if not ctx.touched[t:Addr()] and count_events(t) > 0 then clear_cmd_events(t) end
   end
 
+  local result = { ok = true, warnings = rep.warnings, lists_changed = rep.lists_changed or nil }
+  if main then result.times, result.unfollowed = main.times, main.unfollowed end
   local expected, written = 0, 0
   for _, j in ipairs(jobs) do expected, written = expected + #j.events, written + count_events(j.track) end
-  local slot, offset = slot_label(get_prop(tc, "TCSlot")), tostring(get_prop(tc, "OffsetTCSlot"))
-  result.stats.tc = { no = tcd.no, name = tc.name, created = tc_created, filled = ctx.filled, added = ctx.added,
-    emptied = emptied, slot = slot, offset = offset }
-  result.stats.events = written
-  result.lists_changed = rep.lists_changed or nil
   if written ~= expected then
-    result.ok = false
-    result.msg = string.format("%d von %d Events im Timecode", written, expected)
+    result.ok, result.msg = false, string.format("%d von %d Events im Timecode", written, expected)
     return result
   end
-  result.msg = string.format("Timecode %d \"%s\": %d Events, %d Tracks befüllt, %d neu", tcd.no, tc.name, written, ctx.filled, ctx.added)
-  if #rep.named > 0 then result.msg = result.msg .. "; benannt: " .. table.concat(rep.named, ", ") end
-  if result.follow_deleted then result.msg = result.msg .. "; Follow-Cue gelöscht: " .. table.concat(result.follow_deleted, ", ") end
-  local drifted = result.stats.main and result.stats.main.drifted or 0
-  if drifted > 0 then
-    result.msg = result.msg .. string.format("; %d Cue%s in MA geändert, nicht überschrieben", drifted, drifted == 1 and "" or "s")
+  local slot, offset = slot_label(get_prop(tc, "TCSlot")), tostring(get_prop(tc, "OffsetTCSlot"))
+  local msg = { string.format('Timecode %d "%s": %d Events, %d Tracks befüllt, %d neu', tcd.no, tc.name, written, ctx.filled, ctx.added) }
+  if #rep.named > 0 then msg[#msg + 1] = "benannt: " .. table.concat(rep.named, ", ") end
+  if main and #main.deleted > 0 then msg[#msg + 1] = "Follow-Cue gelöscht: " .. table.concat(main.deleted, ", ") end
+  if main and main.drifted > 0 then
+    msg[#msg + 1] = string.format("%d Cue%s in MA geändert, nicht überschrieben", main.drifted, main.drifted == 1 and "" or "s")
   end
-  if rep.tagged > 0 then
-    result.msg = result.msg .. string.format('; Tag "%s" an %d Sequenz%s', ctx.tag, rep.tagged, rep.tagged == 1 and "" or "en")
-  end
-  if tcd.slot or tcd.slot_offset then result.msg = result.msg .. string.format("; %s, Offset %s", slot, offset) end
-  if execs then result.stats.exec = execs; result.msg = result.msg .. "; " .. exec_text(execs) end
+  if rep.tagged > 0 then msg[#msg + 1] = string.format('Tag "%s" an %d Sequenz%s', ctx.tag, rep.tagged, rep.tagged == 1 and "" or "en") end
+  if tcd.slot or tcd.slot_offset then msg[#msg + 1] = string.format("%s, Offset %s", slot, offset) end
+  if execs then msg[#msg + 1] = exec_text(execs) end
+  result.msg = table.concat(msg, "; ")
   return result
 end
 
@@ -1565,9 +1751,8 @@ local function send(ip, port, msg, peer)
   for _, m in ipairs(PROTOCOL.split(st, json, msg, peer)) do server.sock:sendto(PROTOCOL.pack(st, json, m, peer), ip, port) end
 end
 
--- Token-Eimer: Reaper sendet einen abgewiesenen Sync nach 2,5 s erneut
 local function sync_allowed()
-  local t = now()
+  local t = Time()
   local b = server.bucket
   if not b then b = { tokens = SYNC_BURST, at = t }; server.bucket = b end
   b.tokens = math.min(SYNC_BURST, b.tokens + (t - b.at) * SYNC_PER_S)
@@ -1584,19 +1769,22 @@ local function show_name()
   return ok and n or "?"
 end
 
+-- Eine Seite der Liste what (PROTOCOL.LISTS); eine unbekannte Liste ist leer
 local function list_page(what, from)
-  local pool = what == "tc" and DataPool().Timecodes or DataPool().Sequences
+  local list = PROTOCOL.LIST[what]
+  local pool = list and DataPool()[list.pool]
   local all = {}
+  if not pool then return { t = "list", what = what, from = from, items = {} } end
   for _, o in ipairs(pool:Children()) do
     local ok, no, name = pcall(function() return o.no, o.name end)
     if ok and no then all[#all + 1] = { no, name, o } end
   end
   table.sort(all, function(a, b) return a[1] < b[1] end)
-  -- eine Seite passt meist in ein Paket (geschätzt: Name plus 12 Bytes, mit Besitz 60); sonst teilt send() sie
+  -- Die Größe ist geschätzt: eine Seite passt meist in ein Paket, sonst teilt send() sie
   local items, size, i = {}, 0, from + 1
   while i <= #all and size < PROTOCOL.MAX_DGRAM * 0.7 do
     local o = owner_of(all[i][3])
-    items[#items + 1] = o and { all[i][1], all[i][2], o.id, o.project } or { all[i][1], all[i][2] }
+    items[#items + 1] = PROTOCOL.list_item(all[i][1], all[i][2], o)
     size = size + #tostring(all[i][2]) + (o and 60 or 12)
     i = i + 1
   end
@@ -1606,7 +1794,7 @@ end
 -- Cue-Zeiten einer Main-Sequenz für die Anzeige in Reaper (nur lesen, cue_facts)
 local function times_reply(msg)
   local no = math.tointeger(tonumber(msg.seq))
-  local seq = no and no >= 1 and no <= PROTOCOL.MAX_POOL and DataPool().Sequences[no] or nil
+  local seq = PROTOCOL.pool_no(no) and DataPool().Sequences[no] or nil
   return { t = "times", id = msg.id, seq = no, cues = seq and cue_facts(seq) or {} }
 end
 
@@ -1614,13 +1802,8 @@ local function on_sync(msg, ip, port, peer)
   local id = tostring(msg.id)
   if server.done[id] then send(ip, port, server.done[id], peer); return end
   if not sync_allowed() then return end
-  local res
-  if type(msg.doc) ~= "table" then
-    res = { ok = false, msg = string.format("Reaper-Script ist älter als Plugin %s (Protokoll %d): Script aktualisieren", VERSION, PROTOCOL.VERSION) }
-  else
-    local ok, r = pcall(apply, msg.doc)
-    res = ok and r or { ok = false, msg = "Fehler: " .. tostring(r) }
-  end
+  local ok, r = pcall(apply, msg.doc)
+  local res = ok and r or { ok = false, msg = "Fehler: " .. tostring(r) }
   res.t, res.id = "result", id
   server.done[id] = res
   server.done_order[#server.done_order + 1] = id
@@ -1642,9 +1825,9 @@ local function handle(data, ip, port)
     return
   end
   local peer = type(msg.s) == "string" and msg.s or nil
-  server.last_client = { ip = ip, port = port, time = now(), sid = peer }
+  server.last_client = { ip = ip, port = port, time = Time(), sid = peer }
   if msg.t == "part" then
-    msg = server.inbox:add(json, msg, now(), { ip = ip, port = port, peer = peer })
+    msg = server.inbox:add(json, msg, Time(), { ip = ip, port = port, peer = peer })
     if not msg then return end
   end
   if msg.t == "hello" then
@@ -1659,13 +1842,13 @@ local function handle(data, ip, port)
 end
 
 local function step()
-  for _ = 1, 100 do
-    local data, ip, port = server.sock:receivefrom(65535) -- ohne Größe liest LuaSocket nur 8192 Bytes
+  for _ = 1, STEP_PACKETS do
+    local data, ip, port = server.sock:receivefrom(PROTOCOL.RECV_SIZE)
     if not data then break end
     local ok, e = pcall(handle, data, ip, port)
     if not ok then err("%s", tostring(e)) end
   end
-  server.inbox:stale(now(), 0.6, function(id, parts, from)
+  server.inbox:stale(Time(), PART_ASK_AFTER, function(id, parts, from)
     send(from.ip, from.port, { t = "missing", id = id, parts = parts }, from.peer)
   end)
 end
@@ -1679,33 +1862,36 @@ local VAR_PREFIX = "ReaperSync_"
 local function valid_ip(s) return type(s) == "string" and s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$") ~= nil end
 local function trim(s) return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")) end
 
--- Jede Einstellung: Show-Variable und Prüfung (Text → Wert oder nil, Fehlermeldung).
--- Gilt für Show-Variablen und Dialog-Eingaben gleich.
+-- Jede Einstellung: Show-Variable, Prüfung (Text → Wert oder nil, Fehlermeldung) und ihr Feld in beiden Dialogen.
+-- Gilt für Show-Variablen und Dialog-Eingaben gleich. iface: das Feld startet leer, leer = die IP aus der
+-- Interface-Liste des Dialogs.
 local SETTINGS = {
+  { cfg = "BIND_IP", var = "BindIP", iface = true, parse = function(v)
+      v = trim(v):gsub("%s", "")
+      if valid_ip(v) then return v end
+      return nil, "Ungültige eigene IP: " .. v
+    end,
+    label = "Eigene IP (optional)", filter = "0123456789.", max = 15, vk = "IP4Prefix", empty = "überschreibt die Auswahl" },
   { cfg = "PORT", var = "Port", parse = function(v)
       local n = tonumber(trim(v))
       if n and n >= 1 and n <= 65535 and n == math.floor(n) then return math.floor(n) end
       return nil, "Ungültiger Port: " .. trim(v)
-    end },
-  { cfg = "BIND_IP", var = "BindIP", parse = function(v)
-      v = trim(v):gsub("%s", "")
-      if valid_ip(v) then return v end
-      return nil, "Ungültige eigene IP: " .. v
-    end },
+    end,
+    label = "Port", filter = "0123456789", max = 5, vk = "NumericInput" },
   { cfg = "ALLOW_IP", var = "AllowIP", parse = function(v)
       v = trim(v):gsub("%s", "")
       if v == "" or valid_ip(v) then return v end
       return nil, "Ungültige Reaper-IP: " .. v
-    end },
+    end,
+    label = "Nur von Reaper-IP", filter = "0123456789.", max = 15, vk = "IP4Prefix", empty = "alle zulassen" },
   { cfg = "KEY", var = "Key", parse = function(v)
       v = trim(v)
       local problem = PROTOCOL.key_problem(v)
       if problem then return nil, problem end
       return v
-    end },
+    end,
+    label = "Schlüssel", max = PROTOCOL.KEY_MAX, empty = string.format("leer = ohne Schlüssel (mind. %d Zeichen)", PROTOCOL.KEY_MIN) },
 }
-local SETTING = {}
-for _, st in ipairs(SETTINGS) do SETTING[st.cfg] = st end
 
 local function load_settings()
   local ok, vars = pcall(GlobalVars)
@@ -1728,6 +1914,9 @@ local function save_settings()
   if #failed > 0 then err("Nicht in der Show gespeichert: %s", table.concat(failed, ", ")) end
 end
 
+-- IPv4 erzwingen: LuaSocket 3 bindet "*" sonst als IPv6 (siehe reaper/ma3ts/net.lua)
+local function new_udp() return socket.udp4 and socket.udp4() or socket.udp() end
+
 local function local_interfaces()
   local list, seen = {}, {}
   local function add(ip, label)
@@ -1742,7 +1931,7 @@ local function local_interfaces()
     end
   end
   pcall(function()
-    local u = socket.udp4 and socket.udp4() or socket.udp()
+    local u = new_udp()
     u:setpeername("192.0.2.1", 9) -- nur Routing-Abfrage, es wird nichts gesendet
     local ip = u:getsockname()
     u:close()
@@ -1767,17 +1956,15 @@ rawset(_G, GLOBAL_GEN, MY_GEN)
 
 local function superseded()
   if rawget(_G, GLOBAL_GEN) ~= MY_GEN then return "neuere Plugin-Version geladen" end
-  if myHandle and IsObjectValid then
-    local ok, valid = pcall(IsObjectValid, myHandle)
-    if ok and not valid then return "Plugin-Objekt wurde ersetzt" end
-  end
+  local ok, valid = pcall(IsObjectValid, myHandle)
+  if ok and not valid then return "Plugin-Objekt wurde ersetzt" end
   return nil
 end
 
 local function bind_socket(ip, port)
   local stale = rawget(_G, GLOBAL_SOCK)
   if stale and stale ~= server.sock then pcall(function() stale:close() end); rawset(_G, GLOBAL_SOCK, nil) end
-  local sock = socket.udp4 and socket.udp4() or socket.udp()
+  local sock = new_udp()
   local ok, e = sock:setsockname(ip, port)
   if not ok then sock:close(); return nil, e end
   sock:settimeout(0)
@@ -1836,21 +2023,22 @@ end
 -- Reaper fernsteuern (Transport) und passende Macros anlegen
 ---------------------------------------------------------------------------
 
-local TRANSPORT_LABEL = { playpause = "Reaper Play/Pause", forward = "Reaper vor", back = "Reaper zurück" }
-local function macro_label(action) return TRANSPORT_LABEL[action] or ("Reaper " .. action) end
-local IS_TRANSPORT = {}
-for _, a in ipairs(PROTOCOL.TRANSPORT) do IS_TRANSPORT[a] = true end
+-- Argument des Plugins für einen Transport-Befehl: Plugin "ReaperSync" "REAPER PLAYPAUSE"
+local REMOTE_ARG = "REAPER"
+local function macro_label(t) return "Reaper " .. t.label end
 
 local function send_reaper(arg)
-  local action = tostring(arg):lower()
-  if not IS_TRANSPORT[action] then
-    err("Unbekannter Reaper-Befehl %s (%s)", tostring(arg), table.concat(PROTOCOL.TRANSPORT, ", "):upper())
+  local t = PROTOCOL.TRANSPORT_BY_NAME[tostring(arg):lower()]
+  if not t then
+    local names = {}
+    for _, x in ipairs(PROTOCOL.TRANSPORT) do names[#names + 1] = x.name:upper() end
+    err("Unbekannter Reaper-Befehl %s (%s)", tostring(arg), table.concat(names, ", "))
     return false
   end
   if not (server.running and server.sock) then err("Server läuft nicht - Reaper kann nicht erreicht werden."); return false end
   local c = server.last_client
-  if not c or now() - c.time > 10 then err("Reaper ist nicht verbunden."); return false end
-  send(c.ip, c.port, { t = "transport", cmd = action }, c.sid)
+  if not c or Time() - c.time > PROTOCOL.PEER_TIMEOUT then err("Reaper ist nicht verbunden."); return false end
+  send(c.ip, c.port, { t = "transport", cmd = t.name }, c.sid)
   return true
 end
 
@@ -1863,7 +2051,7 @@ local function create_macros()
     if ok and no then used[no] = true; by_name[name] = m end
   end
   local missing = 0
-  for _, action in ipairs(PROTOCOL.TRANSPORT) do if not by_name[macro_label(action)] then missing = missing + 1 end end
+  for _, t in ipairs(PROTOCOL.TRANSPORT) do if not by_name[macro_label(t)] then missing = missing + 1 end end
   local start = 1
   while missing > 0 do
     local free = true
@@ -1872,28 +2060,24 @@ local function create_macros()
     start = start + 1
   end
   local made, updated, failed = {}, {}, {}
-  local plugin = tostring(pluginName or "ReaperSync")
-  for _, action in ipairs(PROTOCOL.TRANSPORT) do
-    local name = macro_label(action)
-    local m = by_name[name]
+  for _, t in ipairs(PROTOCOL.TRANSPORT) do
+    local name = macro_label(t)
+    local m, why = by_name[name], nil
     if m then
       for i = m:Count(), 1, -1 do pcall(function() m:Delete(i) end) end
       updated[#updated + 1] = m.no
     else
-      local no = start
+      -- gemessen (onPC 2.5.1.1): Macros:Create meldet keinen Fehler, legt aber nichts an; darum Store
+      Cmd(string.format("Store Macro %d /NoConfirm", start))
+      m = pool[start]
+      if m then made[#made + 1] = start else why = string.format("Store Macro %d legt nichts an", start) end
       start = start + 1
-      -- gemessen (onPC 2.5.1.1): Macros:Create meldet keinen Fehler, legt aber nichts an; dann Store
-      pcall(function() pool:Create(no) end)
-      if not pool[no] then Cmd(string.format("Store Macro %d /NoConfirm", no)) end
-      m = pool[no]
-      if m then made[#made + 1] = no end
     end
     if m then
-      import_xml(m, macro_xml(name, string.format('Plugin "%s" "REAPER %s"', plugin, action:upper())))
-      if m:Count() < 1 then failed[#failed + 1] = name end
-    else
-      failed[#failed + 1] = name
+      why = select(2, import_xml(m, macro_xml(name, string.format('Plugin "%s" "%s %s"', tostring(pluginName), REMOTE_ARG, t.name:upper()))))
+      if m:Count() < 1 then why = why or "Macro bleibt leer" else why = nil end
     end
+    if why then failed[#failed + 1] = string.format("%s (%s)", name, why) end
   end
   if #failed > 0 then
     local text = "Macros fehlgeschlagen: " .. table.concat(failed, ", ")
@@ -1912,16 +2096,7 @@ end
 -- Dialog: eigenes MA-Fenster; wo es sich nicht aufbauen lässt, dieselben Felder als MessageBox
 ---------------------------------------------------------------------------
 
--- Eingabefelder beider Dialoge. "Eigene IP" (BIND_IP) startet leer: leer = die IP aus der Interface-Liste.
-local FIELDS = {
-  { cfg = "BIND_IP", label = "Eigene IP (optional)",
-    filter = "0123456789.", max = 15, vk = "IP4Prefix", empty = "überschreibt die Auswahl" },
-  { cfg = "PORT", label = "Port", filter = "0123456789", max = 5, vk = "NumericInput" },
-  { cfg = "ALLOW_IP", label = "Nur von Reaper-IP", filter = "0123456789.", max = 15, vk = "IP4Prefix", empty = "alle zulassen" },
-  { cfg = "KEY", label = "Schlüssel", max = PROTOCOL.KEY_MAX,
-    empty = string.format("leer = ohne Schlüssel (mind. %d Zeichen)", PROTOCOL.KEY_MIN) },
-}
-local function field_value(f) return f.cfg == "BIND_IP" and "" or tostring(CFG[f.cfg]) end
+local function field_value(st) return st.iface and "" or tostring(CFG[st.cfg]) end
 
 local function status_lines()
   local lines = {}
@@ -1931,7 +2106,7 @@ local function status_lines()
     lines[1] = "Status: gestoppt"
   end
   local c = server.last_client
-  local reaper = c and string.format("Reaper zuletzt: %s vor %d s", c.ip, math.floor(now() - c.time + 0.5))
+  local reaper = c and string.format("Reaper zuletzt: %s vor %d s", c.ip, math.floor(Time() - c.time + 0.5))
     or "Reaper: noch keine Verbindung"
   lines[2] = string.format("%s   ·   Plugin %s   ·   Schlüssel %s", reaper, VERSION, key_state())
   return lines
@@ -1941,20 +2116,28 @@ end
 -- Gibt (ok, Fehlermeldung) zurück.
 local function apply_dialog(values, iface, ifaces)
   local new = {}
-  for _, f in ipairs(FIELDS) do
-    local raw = values[f.cfg] or ""
-    if f.cfg == "BIND_IP" and trim(raw) == "" then raw = iface and ifaces[iface] and ifaces[iface].ip or CFG.BIND_IP end
-    local v, problem = SETTING[f.cfg].parse(raw)
+  for _, st in ipairs(SETTINGS) do
+    local raw = values[st.cfg] or ""
+    if st.iface and trim(raw) == "" then raw = iface and ifaces[iface] and ifaces[iface].ip or CFG[st.cfg] end
+    local v, problem = st.parse(raw)
     if v == nil then return false, problem end
-    new[f.cfg] = v
+    new[st.cfg] = v
   end
   for k, v in pairs(new) do CFG[k] = v end
   save_settings()
   return true
 end
 
-local CMD = { CANCEL = 0, APPLY = 1, STOP = 2, SAVE = 3, MACROS = 4 }
+-- Knöpfe beider Dialoge: {Text, Aktion}
+local function dialog_buttons()
+  local first = server.running and { { "Übernehmen", "apply" }, { "Server stoppen", "stop" } }
+    or { { "Server starten", "apply" }, { "Nur speichern", "save" } }
+  first[#first + 1] = { "Reaper-Macros", "macros" }
+  first[#first + 1] = { "Schließen", "close" }
+  return first
+end
 
+-- Ersatz, wo sich das eigene Fenster nicht aufbauen lässt: dieselben Felder als MessageBox.
 -- Rückgabe wie custom_dialog: nil | "stop" | "apply" | "save"
 local function settings_dialog()
   local ifaces = local_interfaces()
@@ -1963,15 +2146,11 @@ local function settings_dialog()
     values[string.format("%s  (%s)", it.ip, it.label)] = i
     if it.ip == CFG.BIND_IP then selected = i end
   end
-  local commands
-  if server.running then
-    commands = { { value = CMD.APPLY, name = "Übernehmen" }, { value = CMD.STOP, name = "Server stoppen" }, { value = CMD.MACROS, name = "Reaper-Macros" }, { value = CMD.CANCEL, name = "Schließen" } }
-  else
-    commands = { { value = CMD.APPLY, name = "Server starten" }, { value = CMD.SAVE, name = "Nur speichern" }, { value = CMD.MACROS, name = "Reaper-Macros" }, { value = CMD.CANCEL, name = "Abbrechen" } }
-  end
+  local buttons, commands = dialog_buttons(), {}
+  for i, b in ipairs(buttons) do commands[i] = { value = i, name = b[1] } end
   local inputs = {}
-  for _, f in ipairs(FIELDS) do
-    inputs[#inputs + 1] = { name = f.label, value = field_value(f), whiteFilter = f.filter, vkPlugin = f.vk, maxTextLength = f.max }
+  for _, st in ipairs(SETTINGS) do
+    inputs[#inputs + 1] = { name = st.label, value = field_value(st), whiteFilter = st.filter, vkPlugin = st.vk, maxTextLength = st.max }
   end
   local lines = status_lines()
   lines[#lines + 1] = ""
@@ -1983,23 +2162,22 @@ local function settings_dialog()
     selectors = { { name = "Interface", selectedValue = selected, type = 1, values = values } },
     inputs = inputs, autoCloseOnInput = false,
   })
-  if not res or not res.success or res.result == CMD.CANCEL then return nil end
-  if res.result == CMD.STOP then return "stop" end
-  if res.result == CMD.MACROS then
-    create_macros()
-    return nil
-  end
+  local action = res and res.success and buttons[res.result] and buttons[res.result][2]
+  if action == "stop" then return "stop" end
+  if action == "macros" then create_macros() end
+  if action ~= "apply" and action ~= "save" then return nil end
   local got = {}
-  for _, f in ipairs(FIELDS) do got[f.cfg] = (res.inputs or {})[f.label] end
+  for _, st in ipairs(SETTINGS) do got[st.cfg] = (res.inputs or {})[st.label] end
   local ok, e = apply_dialog(got, (res.selectors or {}).Interface, ifaces)
   if not ok then
     err("%s - nichts geändert.", e)
     return nil
   end
-  return res.result == CMD.SAVE and "save" or "apply"
+  return action
 end
 
 local UI = { open = false, base = nil, overlay = nil } -- base = eigenes Fenster im ScreenOverlay
+local SIGNAL = "ReaperSync_" -- Signalnamen der Knöpfe: SIGNAL .. Aktion
 
 -- Entfernt das eigene Fenster. Nur wenn das nicht geht, das ganze Overlay leeren (sonst bliebe es stehen).
 local function close_dialog()
@@ -2026,13 +2204,13 @@ local function ui_label(parent, anchors, text)
   return l
 end
 
-local function line_edit(parent, anchors, f)
+local function line_edit(parent, anchors, st)
   local e = parent:Append("LineEdit")
-  e.Anchors, e.Content = anchors, field_value(f)
-  e.Filter = f.filter or ""
-  e.MaxTextLength = f.max or 0
-  e.EmptyText = f.empty or ""
-  e.VKPluginName = f.vk or ""
+  e.Anchors, e.Content = anchors, field_value(st)
+  e.Filter = st.filter or ""
+  e.MaxTextLength = st.max or 0
+  e.EmptyText = st.empty or ""
+  e.VKPluginName = st.vk or ""
   e.TextAlignmentH = "Left"
   return e
 end
@@ -2043,11 +2221,10 @@ local function custom_dialog()
   local selected = 1
   for i, it in ipairs(ifaces) do if it.ip == CFG.BIND_IP then selected = i end end
 
-  -- Zeilen im Rahmen: Status, "Interface", je Interface, je Feld, Abstand
   local IF_ROW, FIELD_ROW = 44, 50
   local rows = { 70, 36 }
   for _ = 1, #ifaces do rows[#rows + 1] = IF_ROW end
-  for _ = 1, #FIELDS do rows[#rows + 1] = FIELD_ROW end
+  for _ = 1, #SETTINGS do rows[#rows + 1] = FIELD_ROW end
   rows[#rows + 1] = 24
   local frame_h = 0
   for _, h in ipairs(rows) do frame_h = frame_h + h end
@@ -2090,56 +2267,53 @@ local function custom_dialog()
     cb.TextAlignmentH = "Left"
     cb.State = (i == selected) and 1 or 0
     cb.PluginComponent = myHandle
-    cb.Clicked = "ReaperSyncIface"
+    cb.Clicked = SIGNAL .. "iface"
     boxes[i] = cb
   end
   local edits = {}
-  for k, f in ipairs(FIELDS) do
+  for k, st in ipairs(SETTINGS) do
     local r = 1 + #ifaces + k
-    ui_label(fr, string.format("0,%d", r), f.label)
-    edits[f.cfg] = line_edit(fr, string.format("1,%d", r), f)
+    ui_label(fr, string.format("0,%d", r), st.label)
+    edits[st.cfg] = line_edit(fr, string.format("1,%d", r), st)
   end
 
+  local buttons = dialog_buttons()
   local grid = base:Append("UILayoutGrid")
-  grid.Anchors, grid.Columns, grid.Rows = "0,2", 4, 1
-  local function button(col, text, signal)
+  grid.Anchors, grid.Columns, grid.Rows = "0,2", #buttons, 1
+  for col, bt in ipairs(buttons) do
     local b = grid:Append("Button")
-    b.Anchors, b.Text, b.Font = string.format("%d,0", col), text, "Regular20"
+    b.Anchors, b.Text, b.Font = string.format("%d,0", col - 1), bt[1], "Regular20"
     b.HasHover, b.TextAlignmentH = "Yes", "Centre"
     b.PluginComponent = myHandle
-    b.Clicked = signal
-    return b
+    b.Clicked = SIGNAL .. bt[2]
   end
-  if server.running then
-    button(0, "Übernehmen", "ReaperSyncApply"); button(1, "Server stoppen", "ReaperSyncStop")
-  else
-    button(0, "Server starten", "ReaperSyncApply"); button(1, "Nur speichern", "ReaperSyncSave")
-  end
-  button(2, "Reaper-Macros", "ReaperSyncMacros")
-  button(3, "Schließen", "ReaperSyncClose")
 
   local action, done, errmsg, info = nil, false, nil, nil
   local function finish(a) action, done = a, true end
-  signalTable.ReaperSyncIface = function(caller)
-    for i, cb in ipairs(boxes) do
-      if cb == caller then selected = i end
-      cb.State = (cb == caller) and 1 or 0
-    end
-  end
   local function try_apply(kind)
     local values = {}
     for key, e in pairs(edits) do values[key] = e.Content end
     local ok, e = apply_dialog(values, selected, ifaces)
     if ok then finish(kind) else errmsg = e end
   end
-  signalTable.ReaperSyncApply = function() try_apply("apply") end
-  signalTable.ReaperSyncSave = function() try_apply("save") end
-  signalTable.ReaperSyncStop = function() finish("stop") end
-  signalTable.ReaperSyncClose = function() finish(nil) end
-  signalTable.ReaperSyncMacros = function()
-    local ok, text = create_macros()
-    if ok then info, errmsg = text, nil else errmsg = text end
-  end
+  -- MA ruft die Knöpfe über ihren Signalnamen in signalTable auf
+  local handlers = {
+    iface = function(caller)
+      for i, cb in ipairs(boxes) do
+        if cb == caller then selected = i end
+        cb.State = (cb == caller) and 1 or 0
+      end
+    end,
+    apply = function() try_apply("apply") end,
+    save = function() try_apply("save") end,
+    stop = function() finish("stop") end,
+    close = function() finish(nil) end,
+    macros = function()
+      local ok, text = create_macros()
+      if ok then info, errmsg = text, nil else errmsg = text end
+    end,
+  }
+  for name, fn in pairs(handlers) do signalTable[SIGNAL .. name] = fn end
 
   local function refresh()
     local lines = status_lines()
@@ -2170,7 +2344,7 @@ local function Main(display, arg)
     if server.running then server.running = false else log("Server läuft nicht.") end
     return
   end
-  local rcmd = arg:match("^REAPER%s+(%u+)$")
+  local rcmd = arg:match("^" .. REMOTE_ARG .. "%s+(%u+)$")
   if rcmd then send_reaper(rcmd); return end
   if arg == "MACROS" then create_macros(); return end
   if arg == "START" then
@@ -2197,11 +2371,10 @@ local function Main(display, arg)
   end
 end
 
--- Test-Hook (tests/): in MA immer nil
+-- Test-Hook (tests/), in MA immer nil. Nur, was die Tests brauchen: apply (ein Sync ohne Netz), Main (so ruft MA das
+-- Plugin auf) und local_interfaces (Interface-Liste der Dialoge).
 if REAPERSYNC_TEST then
-  local T = REAPERSYNC_TEST
-  T.apply, T.handle, T.step, T.server, T.CFG, T.Main = apply, handle, step, server, CFG, Main
-  T.local_interfaces, T.load_settings = local_interfaces, load_settings
+  REAPERSYNC_TEST.apply, REAPERSYNC_TEST.Main, REAPERSYNC_TEST.local_interfaces = apply, Main, local_interfaces
 end
 
 return Main

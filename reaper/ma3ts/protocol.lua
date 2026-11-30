@@ -3,8 +3,15 @@
 -- Eine Quelle für beide Seiten: Das Plugin enthält diese Datei unverändert (tools/embed_shared.lua),
 -- tests/protocol_test.lua prüft die Kopie.
 --
--- Nachrichten sind JSON-Tabellen mit Feld t. Eine Nachricht über MAX_DGRAM Bytes geht in Teilen
--- {t="part", id, i, n, d}; der Empfänger setzt sie mit assembler() wieder zusammen.
+-- Nachrichten sind JSON-Tabellen mit Feld t:
+--   Reaper → MA: hello {v} | list {what, from} | sync {id, doc} | times {id, seq}
+--   MA → Reaper: hello {v, show, ma, plugin} | list {what, from, items, next} | missing {id, parts}
+--                | result {id, ok, msg, warnings, lists_changed, times, unfollowed, conflict, conflicts}
+--                | times {id, seq, cues} | transport {cmd} | auth {reason}
+--   Listen: LISTS, Einträge list_item. Sync-Dokument (doc): Abschnitt "Sync-Dokument" unten. Cue-Zeiten (times,
+--   cues): TIMES, dort auch unfollowed und conflicts. Fehlende Teile (part) fordert MA mit missing an.
+-- Eine Nachricht über MAX_DGRAM Bytes geht in Teilen {t="part", id, i, n, d}; der Empfänger setzt sie mit
+-- assembler() wieder zusammen.
 --
 -- Mit Schlüssel ist jedes Paket "RS1 <HMAC-SHA256 als Hex> <JSON>", im JSON zusätzlich
 -- s = Sitzung des Absenders, c = Zähler des Absenders, p = Sitzung des Empfängers:
@@ -17,8 +24,46 @@ local M = {}
 
 M.VERSION = 6
 
--- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen)
-M.MAX_DGRAM = 8000
+-- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen).
+-- Darum lesen beide Seiten mit RECV_SIZE und senden höchstens MAX_DGRAM.
+M.MAX_DGRAM, M.RECV_SIZE = 8000, 65535
+
+-- Verbindung: Reaper sendet alle HEARTBEAT Sekunden ein hello; ohne Antwort seit PEER_TIMEOUT Sekunden gilt die
+-- Gegenstelle als getrennt. Ein Sync ohne Ergebnis geht nach SYNC_RETRY Sekunden erneut, höchstens SYNC_TRIES mal.
+M.DEFAULT_PORT = 9300
+M.HEARTBEAT, M.PEER_TIMEOUT = 2.0, 6.0
+M.SYNC_RETRY, M.SYNC_TRIES = 2.5, 4
+
+-- Listen aus der Show zur Auswahl in Reaper: name = what in den Nachrichten, pool = Pool in MA (DataPool).
+-- Ein Eintrag ist {Nummer, Name} oder {Nummer, Name, Projekt-ID, Projekt}.
+M.LISTS = { { name = "tc", pool = "Timecodes" }, { name = "seq", pool = "Sequences" } }
+M.LIST = {}
+for _, l in ipairs(M.LISTS) do M.LIST[l.name] = l end
+function M.list_item(no, name, owner)
+  if owner then return { no, name, owner.id, owner.project } end
+  return { no, name }
+end
+-- → Nummer, Name, Besitzer {id=, project=} oder nil
+function M.read_list_item(it) return it[1], it[2], it[3] and { id = it[3], project = it[4] } or nil end
+
+-- Namen für das Sync-Dokument: Steuerzeichen und Leerraum zusammengefasst, " wird ' (Namen landen in MA-Befehlen
+-- zwischen "...").
+function M.clean(s)
+  s = tostring(s or ""):gsub("%c", " "):gsub('"', "'"):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+  return s
+end
+
+-- Name, wie MA ihn speichert: MA entfernt beim Benennen still . ; * , \ | { } & $ ? ~ (in onPC 2.5.1.1 gemessen: aus
+-- "Hit 1.5" wird "Hit 15"). Das Plugin bereinigt Namen vorher genauso, sonst weicht der Name nach jedem Sync ab.
+-- Höchstens MA_NAME_MAX Bytes, gekürzt an einer Zeichengrenze (UTF-8: ein Folgebyte 10xxxxxx gehört zum Zeichen davor).
+M.MA_NAME_MAX = 120
+function M.ma_name(s)
+  s = M.clean((tostring(s or ""):gsub("[%.;%*,\\|{}&%$%?~]", "")))
+  if #s <= M.MA_NAME_MAX then return s end
+  local cut = M.MA_NAME_MAX
+  while cut > 0 and (s:byte(cut + 1) & 0xC0) == 0x80 do cut = cut - 1 end
+  return (s:sub(1, cut):gsub("%s+$", ""))
+end
 
 -- Trigger, die grandMA3 im Timecode als Token kennt.
 -- release: Note-Ende erzeugt ein Release (Taste loslassen). cue: braucht eine Ziel-Cue-Nummer.
@@ -39,24 +84,53 @@ for i = 1, 16 do M.SLOTS[#M.SLOTS + 1] = tostring(i) end
 M.SLOT = {}
 for _, s in ipairs(M.SLOTS) do M.SLOT[s] = true end
 
--- Executors auf einer Page: Main auf 2xx, zwei hoch (belegt 3xx mit), Bumps ab 1xx in der Reihenfolge des Dokuments.
--- Ein Wing hat 15 Spalten (Wing 1: 101/201, Wing 2: 116/216 ...), eine Reihe 90 (MA: 101-190).
-M.MAX_PAGE, M.WINGS, M.WING_COLUMNS, M.ROW_COLUMNS = 9999, 6, 15, 90
-
--- {main=2xx, main_top=3xx, bumps={1xx | false, ...}}; false = kein Platz mehr in der Reihe
-function M.exec_layout(wing, n_bumps)
-  local col = (wing - 1) * M.WING_COLUMNS + 1
-  local bumps = {}
-  for i = 1, n_bumps do
-    local c = col + i - 1
-    bumps[i] = c <= M.ROW_COLUMNS and (100 + c) or false
+-- Bumps des Dokuments mit eigener Sequenz, dazu die Bumps auf der Main-Sequenz (bekommen weder Track noch Executor;
+-- das Plugin meldet sie)
+function M.bumps_of(doc)
+  local main_seq, ok, on_main = doc.main and doc.main.seq, {}, {}
+  for _, b in ipairs(doc.bumps or {}) do
+    if b.seq == main_seq then on_main[#on_main + 1] = b else ok[#ok + 1] = b end
   end
-  return { main = 200 + col, main_top = 300 + col, bumps = bumps }
+  return ok, on_main
 end
 
--- Cue-Zeiten (Fade, Delay) eines Main-Cues. MA meldet je Zeit In und Out: {i=, o=}, jeweils Sekunden, "CueTiming"
--- (Out folgt In) oder der Name eines Timing-Masters. Das Plugin merkt sich in der Cue-Notiz den zuletzt geschriebenen
--- Wert (base). Daraus erkennen beide Seiten gleich, wer eine Zeit geändert hat.
+-- Executors auf einer Page: Main auf 2xx, MAIN_HEIGHT hoch (belegt 3xx mit), Bumps ab 1xx in der Reihenfolge des
+-- Dokuments. Ein Wing hat 15 Spalten (Wing 1: 101/201, Wing 2: 116/216 ...), eine Reihe 90 (MA: 101-190).
+-- Executor-Nummer = Reihe * 100 + Spalte; Height wächst nach oben (+100), Width nach rechts (+1).
+M.MAX_PAGE, M.WINGS, M.WING_COLUMNS, M.ROW_COLUMNS, M.MAIN_HEIGHT = 9999, 6, 15, 90, 2
+
+--[[
+ Plan für exec = {page=, wing=}: { page=, main = 2xx | nil (ohne Main-Sequenz), main_top = 3xx,
+   bumps = { {bump = Bump aus doc.bumps, no = 1xx | false (kein Platz mehr in der Reihe)}, ... },
+   managed(no) = true für die Felder, die das Projekt verwaltet (Main-Feld und Reihe 1xx ab dem Wing) }
+]]
+function M.exec_plan(doc, exec)
+  local col = (exec.wing - 1) * M.WING_COLUMNS + 1
+  local plan = { page = exec.page, main_top = 300 + col, bumps = {} }
+  if doc.main then plan.main = 200 + col end
+  for i, b in ipairs((M.bumps_of(doc))) do
+    local c = col + i - 1
+    plan.bumps[i] = { bump = b, no = c <= M.ROW_COLUMNS and (100 + c) or false }
+  end
+  function plan.managed(no) return (no // 100 == 1 and no % 100 >= col) or no == 200 + col end
+  return plan
+end
+
+--[[
+ Cue-Zeiten der Main-Cues. Marker im Dokument tragen fade/delay in Sekunden (nil: Reaper verwaltet die Zeit nicht).
+ MA meldet die Cues je Marker-ID (Nachricht "times" und Ergebnis eines Syncs):
+   { n = "4" (Cue), fn = "4.1" (Follow-Cue) | nil, f = {i=, o=}, d = {i=, o=}, b = {f=, d=} | nil }
+ i/o = In/Out: Sekunden, "CueTiming" (Out folgt In) oder der Name eines Timing-Masters.
+ b = die Zeiten, die das Plugin zuletzt geschrieben hat (Cue-Notiz). Daraus erkennen beide Seiten gleich, wer eine
+ Zeit geändert hat (time_state).
+ Weitere Felder im Ergebnis eines Syncs (result):
+   unfollowed = { [Marker-ID] = "4.1" (Cue-Nummer) } | nil: Follow-Cues, deren Marker kein "++" mehr hat.
+     Sie bleiben in MA stehen; Reaper fragt nach (drop_follow im Dokument löscht sie).
+   conflicts = { { kind = "Timecode" | "Sequenz", no = Nummer, name = Name in MA, owner = Projektname | nil }, ... }
+     nur mit conflict = true: Ziele eines anderen Projekts (owner) oder ohne Projekt, aber mit Inhalt (owner = nil).
+     Nichts wurde geändert; takeover im Dokument übernimmt die Ziele.
+]]
+M.TIMES = { { key = "fade", short = "f", label = "Fade" }, { key = "delay", short = "d", label = "Delay" } }
 M.TIME_EPS = 0.005
 M.OUT_FOLLOWS_IN = "CueTiming"
 
@@ -74,8 +148,15 @@ function M.time_action(want, ma, base, force)
   return "drift"
 end
 
--- Transport-Befehle aus den MA-Macros an Reaper
-M.TRANSPORT = { "playpause", "forward", "back" }
+-- time_action für die Zeit tk (aus TIMES) des Markers m und seines Cue-Eintrags entry
+function M.time_state(m, entry, tk, force)
+  return M.time_action(m[tk.key], entry[tk.short], entry.b and entry.b[tk.short], force)
+end
+
+-- Transport-Befehle aus den MA-Macros an Reaper (Macro "Reaper Play/Pause" in MA, Anzeige "MA: Play/Pause" in Reaper)
+M.TRANSPORT = { { name = "playpause", label = "Play/Pause" }, { name = "forward", label = "vor" }, { name = "back", label = "zurück" } }
+M.TRANSPORT_BY_NAME = {}
+for _, t in ipairs(M.TRANSPORT) do M.TRANSPORT_BY_NAME[t.name] = t end
 
 -- Größte Pool-Nummer, die das Plugin annimmt
 M.MAX_POOL = 99999
@@ -94,6 +175,10 @@ M.AUTH_REASON = { unsigned = "key_required", bad_mac = "bad_key" }
 
 M.PREFIX = "RS1 "
 M.WINDOW = 512
+-- Zählerfenster für höchstens MAX_PEERS Sitzungen der Gegenseite; eine Flut neuer Sitzungen leert sie alle (jede
+-- echte Gegenstelle baut ihre Sitzung mit dem nächsten hello neu auf). Alte Zähler fallen nur alle PRUNE_EVERY
+-- Pakete heraus: das Aufräumen läuft über das ganze Fenster und kostet sonst bei jedem Paket.
+M.MAX_PEERS, M.PRUNE_EVERY = 32, 128
 
 local MASK = 0xffffffff
 local K = {
@@ -213,7 +298,7 @@ function M.unpack(st, json, data)
   if m.t ~= "hello" and m.p ~= st.sid then return nil, "stale" end
   local pr = st.peers[s]
   if not pr then
-    if st.npeers >= 32 then st.peers, st.npeers = {}, 0 end
+    if st.npeers >= M.MAX_PEERS then st.peers, st.npeers = {}, 0 end
     pr = { max = 0, seen = {} }
     st.peers[s], st.npeers = pr, st.npeers + 1
   end
@@ -221,7 +306,7 @@ function M.unpack(st, json, data)
   pr.seen[c] = true
   if c > pr.max then
     pr.max = c
-    if c % 128 == 0 then for k in pairs(pr.seen) do if k <= c - M.WINDOW then pr.seen[k] = nil end end end
+    if c % M.PRUNE_EVERY == 0 then for k in pairs(pr.seen) do if k <= c - M.WINDOW then pr.seen[k] = nil end end end
   end
   return m
 end
@@ -298,11 +383,28 @@ function Assembler:stale(now, after, fn)
 end
 
 ---------------------------------------------------------------------------
--- Sync-Dokument (Aufbau: ma3ts/core.lua make_doc). Das Plugin prüft es vor jeder Änderung,
--- Reaper vor dem Senden. nil oder Fehlermeldung.
+-- Sync-Dokument. Reaper baut es (ma3ts/core.lua make_doc) und prüft es vor dem Senden, das Plugin vor jeder Änderung
+-- (check_doc: nil oder Fehlermeldung).
+--
+-- doc = {
+--   v = VERSION, project = { id=, name= }, tag = "Opening" | nil,
+--   tc = { no=, name=, offset=sek, duration=sek, slot=SLOTS | nil, slot_offset=sek | nil },
+--   main = { seq=, name=, trigger=MAIN_TRIGGERS,
+--            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
+--   bumps = { {seq=, cue=?, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1|0}, ... }}, ... },
+--   takeover = true | nil,      -- Ziele trotz anderem Besitzer übernehmen
+--   force_names = true | nil,   -- alle Namen neu setzen, auch von Hand vergebene
+--   drop_follow = { Marker-ID, ... } | nil,  -- Follow-Cues dieser Marker (ohne "++") löschen
+--   force_times = { Marker-ID, ... } | nil,  -- Fade/Delay auch über eine Änderung in MA schreiben
+--   exec = { page=, wing=1..WINGS } | nil,   -- Executors zuweisen (exec_plan); bumps[i].key = Taste
+-- }
+-- Marker-Zeiten fade/delay: TIMES (nil = in MA unverändert). Event: {Zeit, Trigger aus TRIGGERS, 1 = Press | 0 = Release}.
+-- bumps[i].note: Notenname allein, nur für Shows von vor 3.0 (Migration, siehe Plugin).
+-- Timecode und Sequenzen heißen nach dem Projekt ("Opening", "Main - Opening", "Clap - Opening").
 ---------------------------------------------------------------------------
 
-local function pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
+function M.pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
+local pool_no = M.pool_no
 local function time_ok(t) return type(t) == "number" and t == t and t >= 0 and t <= 1e6 end
 local function list_ok(v, max) return v == nil or (type(v) == "table" and #v <= max) end
 local function int_in(v, lo, hi) return type(v) == "number" and v == math.floor(v) and v >= lo and v <= hi end
@@ -322,13 +424,14 @@ function M.check_doc(doc)
   local mn = doc.main
   if mn ~= nil then
     if type(mn) ~= "table" or not pool_no(mn.seq) then return "Ungültige Main-Sequenz" end
-    if mn.trigger ~= nil and not M.MAIN_TRIGGER[mn.trigger] then return "Ungültiger Main-Trigger " .. tostring(mn.trigger) end
+    if not M.MAIN_TRIGGER[mn.trigger] then return "Ungültiger Main-Trigger " .. tostring(mn.trigger) end
     if not list_ok(mn.markers, 5000) then return "Zu viele Marker" end
     for _, m in ipairs(mn.markers or {}) do
       if type(m.id) ~= "string" or m.id == "" then return "Marker ohne ID" end
       if not time_ok(m.t) then return "Ungültige Marker-Zeit" end
-      if m.fade ~= nil and not time_ok(m.fade) then return "Ungültige Fade-Zeit" end
-      if m.delay ~= nil and not time_ok(m.delay) then return "Ungültige Delay-Zeit" end
+      for _, tk in ipairs(M.TIMES) do
+        if m[tk.key] ~= nil and not time_ok(m[tk.key]) then return "Ungültige " .. tk.label .. "-Zeit" end
+      end
     end
   end
   if not list_ok(doc.drop_follow, 5000) then return "Zu viele Follow-Cues zum Löschen" end

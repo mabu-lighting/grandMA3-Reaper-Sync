@@ -3,6 +3,8 @@
 -- S._pending sperrt den Sync, bis der Nutzer entschieden hat:
 --   "legacy": eingerichtet ohne Projekt-ID (vor Version 3), Einstellungen könnten aus einem anderen Projekt stammen
 --   "copy":   Datei liegt woanders als beim letzten Speichern (Kopie, "Speichern unter", verschoben)
+--   "unreadable": gespeicherte Einstellungen nicht lesbar. Bis "Neu einrichten" (new_song) speichert save nichts,
+--             damit der alte Text erhalten bleibt.
 
 local json = require("ma3ts.json")
 local protocol = require("ma3ts.protocol")
@@ -19,34 +21,37 @@ function M.defaults()
     tag = "",             -- Tag in MA für alle Sequenzen des Songs
     tc_no = nil,          -- neue Projekte haben bewusst kein Ziel
     main = { enabled = true, seq = nil, trigger = protocol.MAIN_TRIGGERS[1],
-      fade_unit = "keep", fade = 0, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | core.TIME_UNITS
+      fade_unit = "keep", fade = 0, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | id aus core.UNITS
       flags = true },               -- Fade und Delay als Fahnen in der Ruler-Lane "MA3 Fades" (ma3ts.flags)
-    bumps = {},           -- ["pitch"] = { seq=, trigger=, cue=, enabled=, label= }
+    bumps = {},           -- [Tonhöhe] = { seq=, trigger=, cue=, enabled=, label= } (im Projekt: Schlüssel als Text)
     tc_mode = "auto", tc_manual = "00:00:00:00",
     track_filter = "", skip_muted = true, skip_muted_tracks = false, skip_hash_markers = true,
     live = false,
-    artnet_rate = "auto", -- auto | id aus artnet.RATES
+    artnet_rate = "auto", -- auto | id aus tc.RATES
     tc_slot = "keep",     -- keep | protocol.SLOTS
     tc_offset_mode = "keep", -- keep | start (TC-Start aus Reaper) | custom
     tc_offset_custom = "00:00:00:00",
     keep_follow = {},     -- [Marker-ID] = true: Follow-Cue in MA behalten, obwohl der Marker kein "++" mehr hat
-    exec_page = nil,      -- Page in MA für Main (2xx, zwei hoch) und Bumps (ab 1xx); nil = Executors nicht anfassen
-    exec_wing = 1,        -- 1..6, je 15 Spalten (protocol.exec_layout)
+    exec_page = nil,      -- Page in MA für Main (2xx, protocol.MAIN_HEIGHT hoch) und Bumps (ab 1xx); nil = Executors nicht anfassen
+    exec_wing = 1,        -- 1..protocol.WINGS (protocol.exec_plan)
     exec_auto = false,    -- true: bei jedem Sync zuweisen; false: nur mit "Sync + Executors"
   }
 end
 
 function M.global_defaults()
   return {
-    ip = "127.0.0.1", port = 9300,
+    ip = "127.0.0.1", port = protocol.DEFAULT_PORT,
     key = "", -- gemeinsamer Schlüssel mit dem MA-Plugin
     artnet = { enabled = false, target = "ma", broadcast = "2.255.255.255", custom = "", scrub = true,
       stream = 0 }, -- stream: Art-Net-Stream-ID (artnet.stream_id), muss zur Eingangszeile in MA passen
   }
 end
 
+-- Main-Sequenz aktiv: eingeschaltet und mit Sequenz
+function M.main_active(S) return not not (S.main.enabled and S.main.seq) end
+
 function M.project_name(proj)
-  return (reaper.GetProjectName(proj or 0, ""):gsub("%.[Rr][Pp][Pp]$", ""))
+  return (reaper.GetProjectName(proj, ""):gsub("%.[Rr][Pp][Pp]$", ""))
 end
 
 -- Gespeichertes über die Standardwerte legen. Tabellen werden Feld für Feld ergänzt
@@ -63,17 +68,29 @@ local function merge(base, saved)
   return base
 end
 
+-- Gespeicherter JSON-Text → Tabelle; "" = nichts gespeichert; nil = nicht lesbar
 local function decode(raw)
   local ok, t = pcall(json.decode, raw ~= "" and raw or "{}")
-  return ok and type(t) == "table" and t or {}
+  return ok and type(t) == "table" and t or nil
 end
 
 -- path = Datei des Projekts ("" = nie gespeichert)
 function M.load(proj, path)
   local _, raw = reaper.GetProjExtState(proj, M.SECTION, "settings")
-  local saved = decode(raw or "")
+  local saved = decode(raw)
+  if not saved then
+    local S = M.defaults()
+    S.project_name, S._pending = M.project_name(proj), "unreadable"
+    return S
+  end
   local had = next(saved) ~= nil
   local S = merge(M.defaults(), saved)
+  local bumps = {}
+  for k, b in pairs(S.bumps) do
+    local pitch = math.tointeger(tonumber(k))
+    if pitch and type(b) == "table" then bumps[pitch] = b end
+  end
+  S.bumps = bumps
   if S.project_name == "" then S.project_name = M.project_name(proj) end
   if had and not S.project_id then
     S._pending, S.live = "legacy", false
@@ -85,13 +102,15 @@ end
 
 -- Speichert in das Projekt, zu dem S gehört. Ohne offene Entscheidung bekommt der Song ID und Pfad.
 function M.save(proj, S, path)
-  if not (proj and reaper.ValidatePtr(proj, "ReaProject*")) then return end
+  if not (proj and reaper.ValidatePtr(proj, "ReaProject*")) or S._pending == "unreadable" then return end
   if not S._pending then
     S.project_id = S.project_id or reaper.genGuid("")
     if path ~= "" then S.project_path = path end
   end
   local copy = {}
   for k, v in pairs(S) do if k:sub(1, 1) ~= "_" then copy[k] = v end end
+  copy.bumps = {}
+  for pitch, b in pairs(S.bumps) do copy.bumps[tostring(pitch)] = b end
   reaper.SetProjExtState(proj, M.SECTION, "settings", json.encode(copy))
 end
 
@@ -104,7 +123,7 @@ function M.new_song(proj, S)
 end
 
 function M.load_global()
-  return merge(M.global_defaults(), decode(reaper.GetExtState(M.SECTION, "global")))
+  return merge(M.global_defaults(), decode(reaper.GetExtState(M.SECTION, "global")) or {})
 end
 
 function M.save_global(G)

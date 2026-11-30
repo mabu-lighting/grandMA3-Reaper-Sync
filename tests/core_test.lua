@@ -75,11 +75,16 @@ do
   eq(core.make_doc({ tc_no = 1, project_id = "{P}", project_name = "O", tag = ' Show "A" ' }, nil, {}).tag, "Show 'A'", "Tag im Dokument, bereinigt")
   eq(core.make_doc({ tc_no = 1, project_id = "{P}", project_name = "O", tag = "" }, nil, {}).tag, nil, "leerer Tag fehlt im Dokument")
   eq(nd.bumps[1].note, "Clap", "reiner Notenname zusätzlich")
-  eq(core.parse_tc("03:00:00:00"), 10800, "parse_tc")
-  eq(core.parse_tc("00:00:01:15", 29.97), 1 + 15 / 29.97, "parse_tc mit gebrochener Bildrate")
-  eq(core.parse_tc("01.00.00.00"), 3600, "parse_tc mit Punkten")
-  eq(core.parse_tc("."), 0, "parse_tc: Unlesbares zählt als 0")
-  eq(core.parse_tc("12.5"), 12.5, "parse_tc: Sekunden")
+  local tc = require("ma3ts.tc")
+  eq(tc.parse_tc("03:00:00:00"), 10800, "parse_tc")
+  check(math.abs(tc.parse_tc("00:00:01:15", 29.97) - 1.5005) < 1e-4, "parse_tc mit gebrochener Bildrate: 15 Bilder = 0,5005 s")
+  eq(tc.parse_tc("01.00.00.00"), 3600, "parse_tc mit Punkten")
+  eq(tc.parse_tc("."), 0, "parse_tc: Unlesbares zählt als 0")
+  eq(tc.parse_tc("12.5"), 12.5, "parse_tc: Sekunden")
+  local a, b = { x = 1, y = { 1, 2 } }, {}
+  b.y = { 1, 2 }; b.x = 1
+  eq(core.signature(a), core.signature(b), "Signatur unabhängig von der Reihenfolge der Schlüssel")
+  check(core.signature({ y = { 2, 1 } }) ~= core.signature({ y = { 1, 2 } }), "Signatur: Reihenfolge in Listen zählt")
 end
 
 ---------------------------------------------------------------- Dokument besteht die Prüfung des Plugins
@@ -92,11 +97,9 @@ do
     tc_slot = "selected", slot_offset = 3600, main_seq = 40, main_trigger = "Goto", tag = "Show" },
     markers, bumps)
   eq(protocol.check_doc(doc), nil, "vollständiges Dokument wird angenommen")
-  eq(doc.bumps[1].cue, core.DEFAULT_CUE, "Goto ohne eingetragene Cue bekommt die Standard-Cue")
+  eq(doc.bumps[1].cue, 1, "Goto ohne eingetragene Cue bekommt Cue 1")
   eq(doc.bumps[2].cue, nil, "Trigger ohne Cue sendet keine Cue")
   eq(doc.main.name, "Main - Opening", "Main-Name: Projekt hinten")
-  doc.tc.no = protocol.MAX_POOL + 1
-  check(protocol.check_doc(doc) ~= nil, "Timecode-Nummer über dem Pool-Bereich abgelehnt")
 end
 
 ---------------------------------------------------------------- Executors: Taste je Bump, Page und Wing, Aufteilung
@@ -110,20 +113,24 @@ do
   eq(doc.exec.page, 3, "Page im Dokument"); eq(doc.exec.wing, 2, "Wing im Dokument")
   eq(protocol.check_doc(doc), nil, "Dokument mit Executors angenommen")
   eq(core.make_doc({ project_id = "{P}", tc_no = 2 }, nil, {}).exec, nil, "ohne Page keine Executors")
-  for _, bad in ipairs({ { page = 0, wing = 1 }, { page = 10000, wing = 1 }, { page = 1.5, wing = 1 }, { page = 1, wing = 7 }, { page = 1 } }) do
-    doc.exec = bad
-    check(protocol.check_doc(doc) ~= nil, string.format("Page %s / Wing %s abgelehnt", tostring(bad.page), tostring(bad.wing)))
-  end
-  doc.exec = nil
-  doc.bumps[1].key = "Blink"
-  check(protocol.check_doc(doc) ~= nil, "unbekannte Taste abgelehnt")
 
-  local l = protocol.exec_layout(1, 3)
-  eq(string.format("%d %d %d %d %d", l.main, l.main_top, l.bumps[1], l.bumps[2], l.bumps[3]), "201 301 101 102 103", "Wing 1")
-  l = protocol.exec_layout(2, 1)
-  eq(string.format("%d %d %d", l.main, l.main_top, l.bumps[1]), "216 316 116", "Wing 2 beginnt bei Spalte 16")
-  l = protocol.exec_layout(6, 16)
-  eq(l.main, 276, "Wing 6 beginnt bei Spalte 76"); eq(l.bumps[15], 190, "letzter Platz 190"); eq(l.bumps[16], false, "dahinter kein Platz")
+  local function plan(wing, n, with_main)
+    local d = { main = with_main ~= false and { seq = 40 } or nil, bumps = {} }
+    for i = 1, n do d.bumps[i] = { seq = 100 + i } end
+    return protocol.exec_plan(d, { page = 3, wing = wing })
+  end
+  local l = plan(1, 3)
+  eq(string.format("%d %d %d %d %d", l.main, l.main_top, l.bumps[1].no, l.bumps[2].no, l.bumps[3].no), "201 301 101 102 103", "Wing 1")
+  l = plan(2, 1)
+  eq(string.format("%d %d %d", l.main, l.main_top, l.bumps[1].no), "216 316 116", "Wing 2 beginnt bei Spalte 16")
+  l = plan(6, 16)
+  eq(l.main, 276, "Wing 6 beginnt bei Spalte 76"); eq(l.bumps[15].no, 190, "letzter Platz 190"); eq(l.bumps[16].no, false, "dahinter kein Platz")
+  eq(plan(1, 1, false).main, nil, "ohne Main-Sequenz kein Main-Executor")
+  local d = { main = { seq = 40 }, bumps = { { seq = 41 }, { seq = 40 }, { seq = 42 } } }
+  l = protocol.exec_plan(d, { page = 3, wing = 1 })
+  check(#l.bumps == 2 and l.bumps[2].bump.seq == 42 and l.bumps[2].no == 102, "Bump auf der Main-Sequenz bekommt keinen Executor, die anderen rücken auf")
+  check(l.managed(201) and l.managed(105) and not l.managed(301) and not l.managed(205), "verwaltet: Main-Feld und Reihe 1xx")
+  check(not plan(2, 1).managed(115) and plan(2, 1).managed(116), "verwaltet ab der ersten Spalte des Wings")
 end
 
 ---------------------------------------------------------------- Steuerbefehle im Markernamen: Fade, Delay, Follow
@@ -193,8 +200,10 @@ do
   eq(ms[3].fade, 2.6, "Sekunden unabhängig vom Tempo")
   check(ms[4].fade == nil and ms[4].delay == nil, "ohne Befehl und ohne Standard: MA unverändert")
   check(ms[2].delay == nil, "nur Fade angegeben: Delay unverändert")
-  check(ms[1].own_times and not ms[4].own_times, "eigene Zeiten markiert")
-  check(ms[1].own_f and ms[1].own_d and ms[2].own_f and not ms[2].own_d, "eigene Zeiten je Fade und Delay markiert")
+  check(ms[1].own.f and next(ms[4].own) == nil, "eigene Zeiten markiert")
+  check(ms[1].own.f and ms[1].own.d and ms[2].own.f and not ms[2].own.d, "eigene Zeiten je Fade und Delay markiert")
+  check(core.same_spec(ms[1].spec.f, { n = 2, unit = "b" }) and core.same_spec(ms[1].spec.d, { n = 1, unit = "t" }),
+    "Zeitangabe je Fade und Delay, wie geschrieben")
   local md = core.prepare_markers({ { id = "{A}", name = "A", t = 2 }, { id = "{B}", name = "B /f=1", t = 12 }, { id = "{C}", name = "C /d=1b", t = 12 } },
     { tempo = tempo, fade = core.time_spec("1", "t") })
   check(md[1].fade == 2 and md[1].delay == 0, "Standard 1 Takt bei 120 BPM 4/4: 2 s, Delay 0")
@@ -207,17 +216,15 @@ do
   eq(ps("2,6"), "2.6s", "Tabelle: Sekunden mit Komma"); eq(ps("0.5s"), "0.5s", "Tabelle: Sekunden mit s")
   eq(ps(""), "leer", "Tabelle: leer = keine eigene Zeit"); eq(ps("2x"), "nil", "Tabelle: unbekannte Einheit")
   eq(ps("b2"), "nil", "Tabelle: Einheit vorne")
+  check(core.same_spec(core.parse_spec(core.spec_text(s26)), s26), "Feldtext wieder gelesen: gleiche Zeit")
+  check(not core.same_spec({ n = 2, unit = "b" }, { n = 2, unit = "t" }), "andere Einheit: andere Zeit")
 
   local doc = core.make_doc({ project_id = "{P}", project_name = "P", tc_no = 1, main_seq = 5 }, ms, {})
   check(doc.main.markers[1].fade == 1 and doc.main.markers[1].delay == 2, "Zeiten im Sync-Dokument")
-  eq(doc.main.markers[1].fade_spec, nil, "nur Sekunden gehen an MA")
+  check(doc.main.markers[1].spec == nil and doc.main.markers[1].own == nil, "nur Sekunden gehen an MA")
   local protocol = require("ma3ts.protocol")
   doc.v = protocol.VERSION
   eq(protocol.check_doc(doc), nil, "Dokument mit Zeiten angenommen")
-  doc.main.markers[1].fade = -1
-  check(protocol.check_doc(doc) ~= nil, "negative Fade-Zeit abgelehnt")
-  doc.main.markers[1].fade, doc.main.markers[1].delay = 1, 0 / 0
-  check(protocol.check_doc(doc) ~= nil, "ungültige Delay-Zeit abgelehnt")
 end
 
 ---------------------------------------------------------------- Bump aktiv, Name einer Note

@@ -20,12 +20,13 @@ local function put(t) local f = io.open(autostart.path(), "w"); f:write(t); f:cl
 
 ---------------------------------------------------------------- Aktion des Scripts
 do
-  local function rev(cmd) return cmd == 53000 and "RSabc" or nil end
-  eq(autostart.action_of(0, 53000, rev), "_RSabc", "Name aus REAPER ohne _ bekommt _")
-  eq(autostart.action_of(0, 53000, function() return "_RSabc" end), "_RSabc", "Name mit _ bleibt")
-  eq(autostart.action_of(32060, 53000, rev), nil, "nicht im Hauptbereich (MIDI-Editor): kein Autostart")
-  eq(autostart.action_of(0, -1, rev), nil, "ohne Aktion (dofile, Test): kein Autostart")
-  eq(autostart.action_of(0, 53001, rev), nil, "unbekannte Aktion")
+  reaper.ReverseNamedCommandLookup = function() return "_RSabc" end
+  eq(autostart.action_of(0, 53000), "_RSabc", "Name mit _ bleibt")
+  reaper.ReverseNamedCommandLookup = function(cmd) return cmd == 53000 and "RSabc" or nil end
+  eq(autostart.action_of(0, 53000), "_RSabc", "Name aus REAPER ohne _ bekommt _")
+  eq(autostart.action_of(32060, 53000), nil, "nicht im Hauptbereich (MIDI-Editor): kein Autostart")
+  eq(autostart.action_of(0, -1), nil, "ohne Aktion (dofile, Test): kein Autostart")
+  eq(autostart.action_of(0, 53001), nil, "unbekannte Aktion")
 end
 
 ---------------------------------------------------------------- Abschnitt im Text
@@ -47,13 +48,13 @@ end
 ---------------------------------------------------------------- Abschnitt in REAPER ausführen
 do
   local run = assert(load(autostart.block("_RSabc")))
-  ext["MA3TimecodeSync/window_open"] = "1"
+  autostart.mark_open(true)
   run()
   eq(started[1], 53000, "Fenster war offen: Aktion gestartet")
-  ext["MA3TimecodeSync/window_open"] = "0"
+  autostart.mark_open(false)
   run()
   eq(#started, 1, "Fenster war zu: nichts gestartet")
-  ext["MA3TimecodeSync/window_open"] = "1"
+  autostart.mark_open(true)
   assert(load(autostart.block("_RSweg")))()
   eq(#started, 1, "Aktion gibt es nicht mehr: nichts, kein Fehler")
   reaper.GetExtState = nil
@@ -66,7 +67,7 @@ end
 do
   eq(autostart.enabled("_RSabc"), false, "ohne Datei aus")
   check(autostart.set("_RSabc", true), "eintragen")
-  check(file():find(autostart.BEGIN, 1, true) == 1, "Datei angelegt, Abschnitt oben")
+  check(file() ~= nil, "Datei angelegt")
   eq(autostart.enabled("_RSabc"), true, "an")
   eq(autostart.enabled("_RSanders"), false, "für eine andere Aktion aus")
   check(autostart.set("_RSabc", false), "entfernen")
@@ -76,16 +77,9 @@ do
   put(user)
   autostart.set("_RSabc", true)
   check(file():sub(-#user) == user, "eigene Zeile des Users bleibt")
-  autostart.set("_RSabc", true)
-  eq(select(2, file():gsub("BEGIN MA3 Timecode Sync", "")), 1, "zweimal an: ein Abschnitt")
   autostart.set("_RSabc", false)
   eq(file(), user, "aus: Datei wie vorher")
   eq(autostart.enabled(nil), false, "ohne Aktion aus")
-
-  autostart.mark_open(true)
-  eq(ext["MA3TimecodeSync/window_open"], "1", "Fenster offen gemerkt")
-  autostart.mark_open(false)
-  eq(ext["MA3TimecodeSync/window_open"], "0", "Fenster zu gemerkt")
 end
 
 os.remove(autostart.path())

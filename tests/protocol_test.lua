@@ -128,8 +128,68 @@ do
   eq(protocol.time_action(2, ma3, 2), "drift", "MA geändert, Reaper nicht")
   eq(protocol.time_action(4, ma3, 2), "drift", "beide geändert: MA bleibt")
   eq(protocol.time_action(4, ma3, 2, true), "write", "überschreiben auf Wunsch")
-  local doc = { v = protocol.VERSION, project = { id = "{P}" }, tc = { no = 1 }, force_times = { "{A}" } }
-  eq(protocol.check_doc(doc), nil, "Dokument mit force_times angenommen")
-  doc.force_times = { "" }
-  check(protocol.check_doc(doc) ~= nil, "force_times ohne Marker-ID abgelehnt")
+end
+
+---------------------------------------------------------------- Sync-Dokument: was Plugin und Reaper annehmen
+-- Die eine Liste abgelehnter Dokumente. Das Plugin prüft vor jeder Änderung (plugin_test: kein Schreibvorgang).
+do
+  local function base()
+    return { v = protocol.VERSION, project = { id = "{P}", name = "Opening" },
+      tc = { no = 2, name = "Opening", offset = 3600, duration = 60, slot = "selected", slot_offset = 3600 },
+      main = { seq = 40, name = "Main", trigger = "Go+", markers = { { id = "{A}", name = "A", t = 1, fade = 1, delay = 0 } } },
+      bumps = { { seq = 30, key = "Temp", cue = 4, ev = { { 1, "Temp", 1 }, { 2, "Temp", 0 } } } },
+      exec = { page = 3, wing = 2 }, drop_follow = { "{A}" }, force_times = { "{A}" } }
+  end
+  eq(protocol.check_doc(base()), nil, "vollständiges Dokument angenommen")
+  local rejected = {
+    { "kein Dokument", function() return "x" end },
+    { "andere Protokollversion", function(d) d.v = protocol.VERSION - 1 end },
+    { "ohne Projekt-ID", function(d) d.project = nil end },
+    { "leere Projekt-ID", function(d) d.project.id = "" end },
+    { "ohne Timecode-Nummer", function(d) d.tc = {} end },
+    { "Timecode-Nummer 1.5", function(d) d.tc.no = 1.5 end },
+    { "Timecode-Nummer mit Befehl", function(d) d.tc.no = "1; Delete Sequence 1" end },
+    { "Timecode-Nummer 0", function(d) d.tc.no = 0 end },
+    { "Timecode-Nummer über dem Pool", function(d) d.tc.no = protocol.MAX_POOL + 1 end },
+    { "Offset NaN", function(d) d.tc.offset = 0 / 0 end },
+    { "TC-Slot 17", function(d) d.tc.slot = "17" end },
+    { "Main-Sequenz -3", function(d) d.main.seq = -3 end },
+    { "Main-Trigger Top", function(d) d.main.trigger = "Top" end },
+    { "ohne Main-Trigger", function(d) d.main.trigger = nil end },
+    { "Marker ohne ID", function(d) d.main.markers[1].id = nil end },
+    { "negative Fade-Zeit", function(d) d.main.markers[1].fade = -1 end },
+    { "Delay NaN", function(d) d.main.markers[1].delay = 0 / 0 end },
+    { "Event-Trigger mit Befehl", function(d) d.bumps[1].ev[1][2] = "Top; Delete" end },
+    { "negative Event-Zeit", function(d) d.bumps[1].ev[1][1] = -5 end },
+    { "unbekannte Taste", function(d) d.bumps[1].key = "Blink" end },
+    { "Goto-Cue 0", function(d) d.bumps[1].cue = 0 end },
+    { "drop_follow mit Zahl", function(d) d.drop_follow = { 5 } end },
+    { "drop_follow als Text", function(d) d.drop_follow = "{A}" end },
+    { "force_times ohne Marker-ID", function(d) d.force_times = { "" } end },
+    { "Page 0", function(d) d.exec.page = 0 end },
+    { "Page 10000", function(d) d.exec.page = 10000 end },
+    { "Page 1.5", function(d) d.exec.page = 1.5 end },
+    { "Wing 7", function(d) d.exec.wing = 7 end },
+    { "ohne Wing", function(d) d.exec.wing = nil end },
+  }
+  for _, case in ipairs(rejected) do
+    local d = base()
+    d = case[2](d) or d
+    check(protocol.check_doc(d) ~= nil, "abgelehnt: " .. case[1])
+  end
+end
+
+---------------------------------------------------------------- Namen, wie MA sie speichert
+do
+  eq(protocol.ma_name(' Hit 1.5 "live" '), "Hit 15 'live'", "verbotene Zeichen weg, Anführungszeichen ersetzt")
+  -- zu lang: gekürzt, aber nie mitten in einem UTF-8-Zeichen (ä = 2 Bytes, € = 3 Bytes)
+  local function cut(s) local n = protocol.ma_name(s); return n, #n <= protocol.MA_NAME_MAX and utf8.len(n) ~= nil end
+  local n, ok = cut("x" .. string.rep("ä", 70))
+  check(ok, "ä: gekürzt auf gültiges UTF-8 innerhalb der Grenze")
+  eq(n, "x" .. string.rep("ä", 59), "ä: das angeschnittene Zeichen fällt ganz weg")
+  n, ok = cut(string.rep("€", 50))
+  check(ok and n == string.rep("€", 40), "€: 40 ganze Zeichen (120 Bytes)")
+  n, ok = cut("ab" .. string.rep("€", 50))
+  check(ok and n == "ab" .. string.rep("€", 39), "€ verschoben: 39 ganze Zeichen")
+  eq(protocol.ma_name(string.rep("a", 119) .. " b"), string.rep("a", 119), "gekürzt ohne Leerzeichen am Ende")
 end

@@ -7,14 +7,9 @@
 #   Library/Application Support/MA3 Timecode Sync/                      grandMA3-Plugin/, README.md
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Plugin enthält die aktuelle reaper/ma3ts/protocol.lua; für Tests nur prüfen, nichts schreiben
+# Plugin enthält protocol.lua und die Version des Scripts (tools/embed_shared.lua); für Tests nur prüfen, nichts schreiben
 if [ "${1:-}" = "--payload" ]; then lua tools/embed_shared.lua --check; else lua tools/embed_shared.lua >/dev/null; fi
-VERSION=$(sed -n 's/^local VERSION = "\(.*\)"/\1/p' grandma3/ReaperSync.lua)
-SCRIPT_VERSION=$(sed -n 's/^-- @version \(.*\)/\1/p' reaper/MA3_TimecodeSync.lua)
-if [ "$VERSION" != "$SCRIPT_VERSION" ]; then
-  echo "Versionen passen nicht: Plugin $VERSION, Reaper-Script $SCRIPT_VERSION" >&2
-  exit 1
-fi
+VERSION=$(sed -n 's/^-- @version \(.*\)/\1/p' reaper/MA3_TimecodeSync.lua)
 
 payload() { # $1 = Zielordner (entspricht dem Benutzerordner)
   local S="$1/Library/Application Support/REAPER/Scripts/grandMA3 TimecodeTools"

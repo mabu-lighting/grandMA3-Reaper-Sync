@@ -105,7 +105,7 @@ do
   reaper.AddRegionOrMarker(0, true, 50, 60, "User Region", -1, 0)
   reaper.AddRegionOrMarker(0, false, 3, 3, "User Marker", -1, 0)
   local want = { { start = 4, stop = 5, name = "Fade 2b", kind = "own" }, { start = 8, stop = 10, name = "Delay 1t", kind = "delay" } }
-  eq(flags.sync(0, want), true, "Sync ok")
+  flags.sync(0, want)
   eq(#R.lanes, 3, "eigene Lane angehängt")
   eq(R.lanes[3].name, "MA3 Fades", "Lane benannt"); eq(R.lanes[3].locked, 1, "Lane gesperrt")
   eq(in_lane(R, 2), "Fade 2b 4.00-5.00 / Delay 1t 8.00-10.00", "Fahnen in der eigenen Lane")
@@ -142,13 +142,13 @@ end
 
 do
   local R, flags = fake_reaper()
-  eq(flags.sync(0, nil), true, "aus und nie an: ok")
+  flags.sync(0, nil)
   eq(#R.lanes, 2, "aus und nie an: keine Lane angelegt")
 end
 
 do
   local R, flags = fake_reaper({ old = true })
   eq(flags.available(), false, "altes REAPER ohne Regionen-API erkannt")
-  eq(flags.sync(0, { { start = 1, stop = 2, name = "Fade 1t", kind = "own" } }), false, "altes REAPER: Sync meldet false")
+  flags.sync(0, { { start = 1, stop = 2, name = "Fade 1t", kind = "own" } })
   eq(#R.lanes, 2, "altes REAPER: nichts geändert")
 end

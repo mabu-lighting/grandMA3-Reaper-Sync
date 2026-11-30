@@ -7,12 +7,13 @@
 -- Keine dieser Änderungen legt einen Undo-Punkt an.
 
 local core = require("ma3ts.core")
+local palette = require("ma3ts.palette")
 
 local M = {}
 
 M.LANE_NAME = "MA3 Fades"
 local EXT_SECTION, EXT_KEY = "MA3TS_FLAGS", "lane_guid"
-local RGB = { own = { 63, 182, 196 }, default = { 139, 154, 163 }, delay = { 95, 110, 119 } }
+local KIND_COLOR = { own = palette.accent, default = palette.dim, delay = palette.faint }
 
 --[[
  Fahnen zu vorbereiteten Markern (core.prepare_markers, Zeiten relativ zu time0): Delay ab dem Marker, Fade danach.
@@ -22,14 +23,14 @@ local RGB = { own = { 63, 182, 196 }, default = { 139, 154, 163 }, delay = { 95,
 function M.plan(markers, time0)
   local out = {}
   for _, m in ipairs(markers) do
-    local t = (time0 or 0) + m.t
+    local t = time0 + m.t
     local delay = m.delay or 0
     if delay > 0 then
-      out[#out + 1] = { start = t, stop = t + delay, name = "Delay " .. core.spec_text(m.delay_spec), kind = "delay" }
+      out[#out + 1] = { start = t, stop = t + delay, name = "Delay " .. core.spec_text(m.spec.d), kind = "delay" }
     end
     if m.fade and m.fade > 0 then
-      out[#out + 1] = { start = t + delay, stop = t + delay + m.fade, name = "Fade " .. core.spec_text(m.fade_spec),
-        kind = m.own_times and "own" or "default" }
+      out[#out + 1] = { start = t + delay, stop = t + delay + m.fade, name = "Fade " .. core.spec_text(m.spec.f),
+        kind = next(m.own) and "own" or "default" }
     end
   end
   return out
@@ -41,8 +42,8 @@ function M.available()
 end
 
 local function color(kind)
-  local c = RGB[kind]
-  return reaper.ColorToNative(c[1], c[2], c[3]) | 0x1000000
+  local c = KIND_COLOR[kind]
+  return reaper.ColorToNative((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF) | 0x1000000
 end
 
 local function key(start, stop, name, col)
@@ -81,7 +82,6 @@ local function lane_regions(proj, lane)
   return list
 end
 
--- Nur ändern, was abweicht: überzählige Regionen löschen, fehlende anlegen
 local function reconcile(proj, lane, want)
   local need = {}
   for _, f in ipairs(want) do
@@ -109,24 +109,23 @@ local function reconcile(proj, lane, want)
 end
 
 -- Bringt die Lane auf den Stand von want (Liste aus M.plan). want = nil leert die Lane und blendet sie aus.
--- Rückgabe: false, wenn REAPER keine Ruler-Lanes kann
+-- Ohne Ruler-Lanes (älteres REAPER) geschieht nichts.
 function M.sync(proj, want)
-  if not M.available() then return false end
+  if not M.available() then return end
   local lane = find_lane(proj)
   if not want then
     if lane then
       reconcile(proj, lane, {})
       reaper.GetSetProjectInfo(proj, "RULER_LANE_HIDDEN:" .. lane, 1, true)
     end
-    return true
+    return
   end
   lane = lane or create_lane(proj)
-  if not lane then return false end
+  if not lane then return end
   if reaper.GetSetProjectInfo(proj, "RULER_LANE_HIDDEN:" .. lane, 0, false) ~= 0 then
     reaper.GetSetProjectInfo(proj, "RULER_LANE_HIDDEN:" .. lane, 0, true)
   end
   reconcile(proj, lane, want)
-  return true
 end
 
 return M

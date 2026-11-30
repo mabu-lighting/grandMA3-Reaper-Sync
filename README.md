@@ -176,6 +176,8 @@ Tag den alten. Der Tag selbst bleibt im Tag-Pool stehen.
 - **Ältere Projekte** ohne ID melden „Einstellungen prüfen“ und senden nichts, bis **Einstellungen stimmen** geklickt ist.
 - **Kopien:** Liegt die Datei woanders als beim letzten Speichern („Speichern unter“, Finder-Kopie, verschoben), fragt das
   Skript: **Neuer Song** (neue ID, keine Ziele, Bump-Trigger bleiben als Vorlage) oder **Dasselbe Projekt**.
+- **Unlesbare Einstellungen** (beschädigter Projekttext) melden „Einstellungen unlesbar“ und senden nichts. Das Skript
+  überschreibt den alten Text erst nach **Neu einrichten** (wie ein neuer Song).
 
 ### Art-Net-Timecode
 
@@ -239,7 +241,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   von selbst um, z. B. „Opening - Main“ → „Main - Opening“.
 
 **Main-Sequenz**
-- Jeder Cue trägt die Notiz `RS:<Marker-ID>` und ist so dauerhaft an seinen Reaper-Marker gekoppelt:
+- Jeder Cue trägt in der ersten Zeile seiner Notiz `RS:<Marker-ID>` und ist so dauerhaft an seinen Reaper-Marker
+  gekoppelt. Ab der zweiten Zeile ist Platz für eigenen Text: Das Plugin liest ihn nicht und lässt ihn unverändert.
   - Marker **umbenannt** → derselbe Cue wird umbenannt.
   - Marker **verschoben** → nur das Timecode-Event wandert, der Cue bleibt.
   - Marker **neu** → neuer Cue an der passenden Stelle, ohne andere umzunummerieren (z. B. 1.1 zwischen 1 und 2).
@@ -268,31 +271,46 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (740 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (834 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
+  allein). Ein Test soll bei einer Regression scheitern und nur dann: geprüft werden Fakten (Werte in MA, Zahl der
+  Schreibvorgänge, Nummern und IDs in Hinweisen), nicht Sätze oder interne Notizen.
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
-    Prüfung des Plugins), Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
-  - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
+    Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
+  - `artnet_test`: Art-Net-Paket, Stream ID, Ziel-IP, Timecode-Rechnung (`tc.lua`): 24/25/30 fps, 29,97 Drop-Frame,
+    gebrochene Bildraten aus Reaper; Sender (Fehler verschwindet beim Ausschalten und bei neuem Ziel; ohne LuaSocket
+    nur Anzeige, den Hinweis gibt `net.offline`)
+  - `field_test`: Eingabefelder gelten erst beim Verlassen (halb getippte Zahl kommt nie an), abgelehnte Eingabe
+    verschwindet, Eingabe über einen Projektwechsel hinweg gilt nicht
   - `protocol_test`: SHA-256/HMAC-Prüfvektoren, Schlüssel, Wiederholungsschutz, Teilen und Zusammensetzen, Plugin-Kopie,
-    Regel „wer hat die Cue-Zeit geändert“
-  - `plugin_test`: Plugin gegen nachgebaute MA-API (`tests/ma_mock.lua`): Cues, Tracks, Namen, Tags, TC-Slot, Besitz,
-    Eingabeprüfung, Server, Dialog, Macros, Transport, leer gebliebene Tracks, abgelehntes Cue-Ziel, Follow-Cue löschen,
-    Cue-Zeiten mit Notiz: Reaper ändert, MA ändert, beide ändern, überschreiben, übernehmen, alte Notiz, MA setzt nicht
-  - `net_test`: Reaper-Netzwerkmodul gegen das Plugin, mit und ohne Schlüssel, 300 Marker, Listen, falsche Version,
-    Sendefehler, Abfrage der Cue-Zeiten (alle 2 s, nicht während eines Syncs, veraltete Antwort verworfen)
-  - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs: Tab-Wechsel, Live, Kopie, Altprojekt, Konflikt,
-    Nachfrage zum Follow-Cue, Abweichung in MA, Übernehmen, In Cue, Tabelle, Executors nur mit Button
+    Regel „wer hat die Cue-Zeit geändert“, die eine Liste abgelehnter Sync-Dokumente, Namen wie MA (UTF-8 nie halb)
+  - `plugin_test`: Plugin gegen nachgebaute MA-API (`tests/ma_mock.lua`, mit Schreib-Log und Liste unbekannter
+    Befehle); je Abschnitt ein frisch geladenes Plugin, danach kein Befehl, den MA nicht kennt. Cues, Tracks, Namen und
+    Tags (Wiederholung schreibt nichts), TC-Slot, Besitz (gelesen aus der list-Antwort wie in Reaper; Konflikt ohne
+    Schreibvorgang), abgelehntes Dokument ohne Schreibvorgang, Server über START (Teile, Wiederholung, Ratenbegrenzung),
+    Dialog und Show-Variablen, Macros, Transport, leer gebliebene Tracks, abgelehntes Cue-Ziel, Follow-Cue löschen,
+    Cue-Zeiten: Reaper ändert, MA ändert, beide ändern, überschreiben, übernehmen, alte Notiz, MA setzt nicht;
+    Notizen nach Bedeutung geprüft (anderer Leerraum in MA ist kein Fehler, verlorener eigener Text schon); eigener
+    Text ab der zweiten Zeile der Cue-Notiz bleibt und zählt nicht als Fade/Delay
+  - `net_test`: Reaper-Netzwerkmodul gegen den laufenden Plugin-Server, mit und ohne Schlüssel (gefälschte Pakete und
+    Pakete einer alten Sitzung schreiben nichts), 300 Marker, Listen, falsche Version, Sendefehler, Abfrage der
+    Cue-Zeiten (alle 2 s, nicht während eines Syncs, veraltete Antwort verworfen), Ersatz ohne LuaSocket
+  - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs, je Abschnitt ein neuer Song: Tab-Wechsel, Live, Kopie,
+    Altprojekt, unlesbare Einstellungen (nicht überschrieben bis „Neu einrichten“), altes Projekt laden und speichern
+    (Bump-Schlüssel als Text), Konflikt, Nachfrage zum Follow-Cue, Abweichung in MA, Übernehmen, In Cue, Tabelle,
+    Executors nur mit Button; Vertrag mit `net.lua` (`net.new` und `net.offline` bieten, was songs.lua laut Quelltext
+    nutzt; Rückrufe kommen an)
   - `flags_test`: Fade-Fahnen gegen nachgebaute Lane- und Regionen-API: Plan aus Markern, eigene Lane, nur Abweichungen
     ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER
   - `autostart_test`: Abschnitt in `__startup.lua` eintragen und entfernen (fremde Zeilen bleiben, leere Datei wird
-    gelöscht), Abschnitt ausführen (öffnet nur bei `window_open` = 1, Fehler brechen die Datei nicht ab)
+    gelöscht), Abschnitt ausführen (öffnet nur, wenn das Fenster offen gemerkt ist; Fehler brechen die Datei nicht ab)
 - Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
   veraltete Dateien)
 - Oberfläche: `bash tests/ui_smoke.sh` zeichnet alle Tabs in einer eigenen REAPER-Instanz (braucht REAPER und ReaImGui;
   die eigene REAPER-Einrichtung bleibt unberührt). Prüft auch, dass der Art-Net-Schalter bei jeder Zeit gleich breit
   bleibt: Die Schrift hat verschieden breite Ziffern („11“ 12 px, „00“ 16 px), darum steht die Zeit in festen Zellen.
   Prüft auch die Fade-Fahnen im echten REAPER: sechs Fahnen an den erwarteten Stellen (120 BPM 4/4), fünf Marker
-  unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt. Executors ohne Button nicht im Dokument;
-  Abweichung in MA erkannt; Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt).
+  unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt. Executors aus der echten Analyse
+  (Page, Wing, Taste je Bump); Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt).
 - REAPER 7.79 (isolierte Instanz) mit dem echten Script als Aktion: `Scripts/__startup.lua` läuft beim Start; der Abschnitt
   startet das Script bei `window_open` = 1 (UDP-Sockets offen), bei 0 nicht; ein Fehler weiter unten in der Datei stört
   ihn nicht. Nach regulärem Beenden steht `window_open` = 1 in `reaper-extstate.ini`. `ReverseNamedCommandLookup`
@@ -324,8 +342,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Notiz `RS:<ID> F1.5 D0.5`; in MA geändert (nur `CueInFade`, Out bleibt „CueTiming“, und per `CueFade`) erkannt und
   nicht überschrieben („2 Cues in MA geändert“); Abfrage `times` als JSON (311 Bytes) meldet die Abweichung;
   `force_times` schreibt; übernommener Wert ohne Befehl; Executors nur mit `exec`. Gemessen: `Set Sequence 950 Cue 1
-  Property "CueFade" 0.7 "CueDelay" 0.3` setzt nur das Fade, zwei Befehle mit „;“ in einem `Cmd` setzen nichts.
-  Darum sendet das Plugin ab 4.6.0 einen Befehl je Zeit (vorher fehlte das Delay, wenn Fade und Delay zugleich neu waren).
+  Property "CueFade" 0.7 "CueDelay" 0.3` setzt nur das Fade; zwei vollständige Befehle mit „;“ in einem `Cmd` setzen
+  beide. Das Plugin sendet ab 4.6.0 ein `Cmd` je Zeit (vorher fehlte das Delay, wenn Fade und Delay zugleich neu waren).
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt
@@ -433,13 +451,19 @@ Marker können `fade` und `delay` (Sekunden) tragen. Für einen Sync kommen dazu
 
 ```
 reaper/MA3_TimecodeSync.lua   Oberfläche und Schleife
-reaper/ma3ts/songs.lua        Song im aktiven Tab: Einstellungen, Analyse, Sync, Live, Tab-Wechsel
+reaper/ma3ts/songs.lua        Song im aktiven Tab (Modell der Oberfläche): Einstellungen, Analyse, Fahnen, Sync-Aktionen,
+                              Live, Tab-Wechsel
 reaper/ma3ts/settings.lua     Einstellungen je Song (im Projekt) und global; Kopie und Altprojekt erkennen
 reaper/ma3ts/project.lua      Reaper-Projekt lesen (Marker, Noten, TC-Start) → Sync-Dokument
-reaper/ma3ts/core.lua         Song → Sync-Dokument (ohne Reaper-API)
-reaper/ma3ts/protocol.lua     Protokoll beider Seiten: Version, Vokabular, Schlüssel, Teilen (Kopie im Plugin)
-reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung, Abfrage der Cue-Zeiten)
-reaper/ma3ts/artnet.lua       Art-Net-Timecode: Paket und Sender
+reaper/ma3ts/core.lua         Song → Sync-Dokument (ohne Reaper-API): Marker-Befehle, Zeitangaben, Bumps, Signatur
+reaper/ma3ts/protocol.lua     Protokoll beider Seiten: Nachrichten, Sync-Dokument, Vokabular, Schlüssel, Teilen
+                              (Kopie im Plugin)
+reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung, Abfrage der Cue-Zeiten);
+                              Ersatz ohne LuaSocket (net.offline)
+reaper/ma3ts/tc.lua           Timecode: Bildraten, Sekunden ↔ hh:mm:ss:ff (29,97 Drop-Frame), Standard-Bildrate
+reaper/ma3ts/artnet.lua       Art-Net-Timecode: Ziel-IP, Paket und Sender
+reaper/ma3ts/palette.lua      Farben für Oberfläche und Fade-Fahnen
+reaper/ma3ts/field.lua        Eingabefelder, die erst beim Verlassen gelten
 reaper/ma3ts/flags.lua        Fade-Fahnen als Regionen in der Ruler-Lane „MA3 Fades“
 reaper/ma3ts/autostart.lua    Fenster beim Start von REAPER wieder öffnen (Abschnitt in Scripts/__startup.lua)
 reaper/ma3ts/json.lua         rxi/json.lua (MIT), identisch mit der MA-Version
