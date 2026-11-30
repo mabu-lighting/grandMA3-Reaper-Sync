@@ -125,6 +125,8 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    schreibt `/f…` bzw. `/d…` in den Markernamen (ein Undo-Schritt in REAPER). Ein leeres Feld entfernt die eigene Zeit,
    dann gilt der Standard. Ohne eigene Zeit steht der Standard grau im Feld, bei *Unverändert* der Wert aus MA. Neben
    Beats und Takten stehen die Sekunden. Die Spalte *Cue* zeigt die Cue-Nummer aus MA (mit Follow-Cue).
+   Die Spaltenbreiten lassen sich mit der Maus an den Trennlinien ziehen; ReaImGui merkt sie sich. Rechtsklick auf die
+   Kopfzeile bietet „Size column to fit“ und „Reset“. Die Eingabefelder werden mit ihrer Spalte breiter.
    **Änderung in MA:** Das Tool fragt MA alle 2 s nach den Zeiten der Main-Cues. Hat jemand Fade oder Delay eines Cues in
    MA geändert, steht der Wert aus MA orange in der Tabelle („MA 3,00 s“), und der Sync überschreibt ihn nicht. In der
    Zeile: **Übernehmen** schreibt den Wert aus MA in Sekunden in den Marker; **In Cue** schreibt den Wert aus Reaper in

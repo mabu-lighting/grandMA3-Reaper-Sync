@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.6.0
+-- @version 4.6.1
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -629,11 +629,17 @@ local function cell_text(spec) return num_text(spec.n) .. spec.unit end
 
 -- Eingabefeld: zeigt die eigene Zeit des Markers ("2b"), sonst als Platzhalter den Standard oder den Wert aus MA.
 -- Daneben die Sekunden, bei einer Änderung in MA deren Wert. Eine Eingabe schreibt "/f…" bzw. "/d…" in den Marker.
+-- Das Feld füllt die Spalte bis auf diesen Text: eine breiter gezogene Spalte gibt dem Feld mehr Platz.
+local TIME_INPUT_MIN = 36
 local function time_cell(m, tk, ma_now, ma_drift)
   local own, spec, sec = m["own_" .. tk.short], m[tk.spec], m[tk.key]
   local placeholder = spec and cell_text(spec) or (ma_now and ma_text(ma_now)) or "–"
   local id = tk.short .. m.id
-  ImGui.SetNextItemWidth(ctx, 52)
+  local note, note_col
+  if ma_drift then note, note_col = "MA " .. ma_text(ma_drift), C.warn
+  elseif sec and spec.unit ~= "s" then note, note_col = sec_text(sec), C.dim end
+  local note_w = note and (ImGui.CalcTextSize(ctx, note) + 6) or 0
+  ImGui.SetNextItemWidth(ctx, math.max(TIME_INPUT_MIN, ImGui.GetContentRegionAvail(ctx) - note_w))
   local _, txt = ImGui.InputTextWithHint(ctx, "##" .. tk.short, placeholder, ui.cell[id] or (own and cell_text(spec) or ""))
   local done = ImGui.IsItemDeactivatedAfterEdit(ctx)
   ui.cell[id] = ImGui.IsItemActive(ctx) and txt or nil
@@ -644,14 +650,11 @@ local function time_cell(m, tk, ma_now, ma_drift)
     local same = own and new and cell_text(new) == cell_text(spec)
     if new ~= nil and (new or own) and not same then song:set_time(m.id, tk.short, new); edited = true end
   end
+  if not note then return end
   ImGui.SameLine(ctx, 0, 6)
   ImGui.AlignTextToFramePadding(ctx)
-  if ma_drift then
-    ImGui.TextColored(ctx, C.warn, "MA " .. ma_text(ma_drift))
-    hint("In MA geändert. Reaper: " .. (sec and sec_text(sec) or "–"))
-  elseif sec and spec.unit ~= "s" then
-    text_dim(sec_text(sec))
-  end
+  ImGui.TextColored(ctx, note_col, note)
+  if ma_drift then hint("In MA geändert. Reaper: " .. (sec and sec_text(sec) or "–")) end
 end
 
 local function tab_main()
@@ -677,7 +680,9 @@ local function tab_main()
   end
   local drift = {}
   for _, d in ipairs(song:drifts()) do drift[d.id] = d.ma end
+  -- Spaltenbreiten mit der Maus ziehbar (Rechtsklick auf die Kopfzeile: auf Inhalt anpassen); ReaImGui merkt sie sich
   local tflags = ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY | ImGui.TableFlags_BordersInnerH | ImGui.TableFlags_PadOuterX
+    | ImGui.TableFlags_Resizable | ImGui.TableFlags_BordersInnerV
   if ImGui.BeginTable(ctx, "markers", 5, tflags, 0, -ImGui.GetTextLineHeightWithSpacing(ctx) - 4) then
     ImGui.TableSetupScrollFreeze(ctx, 0, 1)
     ImGui.TableSetupColumn(ctx, "Timecode", ImGui.TableColumnFlags_WidthFixed, 100)
