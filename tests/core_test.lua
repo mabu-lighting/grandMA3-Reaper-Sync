@@ -104,7 +104,7 @@ do
   local protocol = require("ma3ts.protocol")
   local bumps = core.build_bumps({ { pitch = 1, start = 1, stop = 2 }, { pitch = 2, start = 3, stop = 4 } },
     { [1] = { seq = 31, trigger = "Temp" }, [2] = { seq = 30, trigger = "Swop" } })
-  local doc = core.make_doc({ project_id = "{P}", project_name = "O", tc_no = 2, main_seq = 40, exec_page = 3, exec_wing = 2 }, {}, bumps)
+  local doc = core.make_doc({ project_id = "{P}", project_name = "O", tc_no = 2, main_seq = 40, exec = { page = 3, wing = 2 } }, {}, bumps)
   eq(doc.bumps[1].seq, 30, "Bumps nach Sequenz sortiert (= Reihenfolge auf den Executors)")
   eq(doc.bumps[1].key, "Swop", "Taste = Trigger aus Reaper"); eq(doc.bumps[2].key, "Temp", "Taste je Bump")
   eq(doc.exec.page, 3, "Page im Dokument"); eq(doc.exec.wing, 2, "Wing im Dokument")
@@ -152,6 +152,23 @@ do
   eq(pm("Intro /f"), "Intro /f|false|-|-", "ohne Zahl kein Befehl")
   eq(pm("Intro"), "Intro|false|-|-", "ohne Befehle unverändert")
 
+  -- Zeiten aus der Tabelle in den Markernamen schreiben
+  local function mt(raw, f, d) return core.marker_with_times(raw, { f = f, d = d }) end
+  local s2b, s1t, s26 = { n = 2, unit = "b" }, { n = 1, unit = "t" }, { n = 2.6, unit = "s" }
+  eq(mt("Intro", s2b), "Intro /f2b", "neues Fade hinten")
+  eq(mt("Drop /f2b /d1t ++", s1t), "Drop /d1t /f1t ++", "Fade ersetzt, Delay bleibt, ++ bleibt am Ende")
+  eq(mt("Drop /f=2b /d1t ++", false, false), "Drop ++", "beide entfernt, auch mit =")
+  eq(mt("Hit++", nil, s26), "Hit /d2,6 ++", "Sekunden ohne Einheit, mit Komma; ++ direkt am Namen")
+  eq(mt("Drop /f2x", s2b), "Drop /f2x /f2b", "unlesbarer Befehl bleibt stehen")
+  eq(mt("AC/DC  live /d1t", { n = 0, unit = "s" }), "AC/DC live /d1t /f0", "0 s; / mitten im Wort bleibt")
+  eq(mt("/f1t Chorus", s2b), "Chorus /f2b", "Befehl vorne ersetzt")
+  for _, raw in ipairs({ "Drop /f2b /d1t ++", "Hit++", "/d1t Chorus", "A /f=2,6" }) do
+    local name, follow, t = core.parse_marker(raw)
+    local name2, follow2, t2 = core.parse_marker(mt(raw, s1t, s26))
+    check(name2 == name and follow2 == follow and t2.f.n == 1 and t2.f.unit == "t" and t2.d.n == 2.6,
+      "umgeschrieben und wieder gelesen: " .. raw)
+  end
+
   -- Tempo je Stelle: bis 10 s 120 BPM 4/4, danach 90 BPM 3/4
   local function tempo(t) if t < 10 then return 120, 4 end return 90, 3 end
   local ms = core.prepare_markers({
@@ -163,6 +180,7 @@ do
   check(ms[4].fade == nil and ms[4].delay == nil, "ohne Befehl und ohne Standard: MA unverändert")
   check(ms[2].delay == nil, "nur Fade angegeben: Delay unverändert")
   check(ms[1].own_times and not ms[4].own_times, "eigene Zeiten markiert")
+  check(ms[1].own_f and ms[1].own_d and ms[2].own_f and not ms[2].own_d, "eigene Zeiten je Fade und Delay markiert")
   local md = core.prepare_markers({ { id = "{A}", name = "A", t = 2 }, { id = "{B}", name = "B /f=1", t = 12 }, { id = "{C}", name = "C /d=1b", t = 12 } },
     { tempo = tempo, fade = core.time_spec("1", "t") })
   check(md[1].fade == 2 and md[1].delay == 0, "Standard 1 Takt bei 120 BPM 4/4: 2 s, Delay 0")
@@ -170,6 +188,11 @@ do
   check(md[3].fade == 2 and md[3].delay == 0.667, "Standard-Fade nach dem Tempo an der Stelle, eigenes Delay")
   eq(core.time_spec("2,5", "b").n, 2.5, "Standardwert mit Komma")
   eq(core.time_spec("2", "x"), nil, "unbekannte Einheit")
+  local function ps(t) local v = core.parse_spec(t); return v == false and "leer" or v and (v.n .. v.unit) or "nil" end
+  eq(ps("2b"), "2b", "Tabelle: Beats"); eq(ps(" 1 T "), "1t", "Tabelle: Takte mit Leerzeichen")
+  eq(ps("2,6"), "2.6s", "Tabelle: Sekunden mit Komma"); eq(ps("0.5s"), "0.5s", "Tabelle: Sekunden mit s")
+  eq(ps(""), "leer", "Tabelle: leer = keine eigene Zeit"); eq(ps("2x"), "nil", "Tabelle: unbekannte Einheit")
+  eq(ps("b2"), "nil", "Tabelle: Einheit vorne")
 
   local doc = core.make_doc({ project_id = "{P}", project_name = "P", tc_no = 1, main_seq = 5 }, ms, {})
   check(doc.main.markers[1].fade == 1 and doc.main.markers[1].delay == 2, "Zeiten im Sync-Dokument")

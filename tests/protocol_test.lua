@@ -111,3 +111,25 @@ do
   check(protocol.key_problem(string.rep("k", protocol.KEY_MIN - 1)) ~= nil, "zu kurz")
   check(protocol.key_problem(string.rep("k", protocol.KEY_MAX + 1)) ~= nil, "zu lang")
 end
+
+---------------------------------------------------------------- Cue-Zeiten: wer hat geändert?
+do
+  local CT = protocol.OUT_FOLLOWS_IN
+  check(protocol.time_is({ i = 2, o = CT }, 2), "In 2, Out folgt In")
+  check(protocol.time_is({ i = 2.003, o = 2 }, 2), "Out getrennt, aber gleich (Toleranz)")
+  check(not protocol.time_is({ i = 2, o = 5 }, 2), "Out getrennt und anders")
+  check(not protocol.time_is({ i = "Master 1", o = CT }, 2), "Timing-Master ist keine Zahl")
+  check(not protocol.time_is(nil, 2) and not protocol.time_is({ i = 2, o = CT }, nil), "ohne Wert nie gleich")
+  local ma3 = { i = 3, o = CT }
+  eq(protocol.time_action(nil, ma3, 2), "same", "Reaper verwaltet die Zeit nicht")
+  eq(protocol.time_action(3, ma3, 2), "same", "gleich: nichts zu tun (auch nach Übernehmen)")
+  eq(protocol.time_action(4, ma3, nil), "write", "nichts gemerkt: Reaper schreibt")
+  eq(protocol.time_action(4, ma3, 3), "write", "MA wie zuletzt geschrieben: Reaper schreibt")
+  eq(protocol.time_action(2, ma3, 2), "drift", "MA geändert, Reaper nicht")
+  eq(protocol.time_action(4, ma3, 2), "drift", "beide geändert: MA bleibt")
+  eq(protocol.time_action(4, ma3, 2, true), "write", "überschreiben auf Wunsch")
+  local doc = { v = protocol.VERSION, project = { id = "{P}" }, tc = { no = 1 }, force_times = { "{A}" } }
+  eq(protocol.check_doc(doc), nil, "Dokument mit force_times angenommen")
+  doc.force_times = { "" }
+  check(protocol.check_doc(doc) ~= nil, "force_times ohne Marker-ID abgelehnt")
+end

@@ -22,17 +22,20 @@ local songs = require("ma3ts.songs")
 
 -- Analyse: Inhalt des aktiven Projekts plus Einstellungen
 local project = { analyze = function(S)
+  local exec = S.exec_page and { page = S.exec_page, wing = S.exec_wing } or nil
   local doc = { v = protocol.VERSION, project = S.project_id and { id = S.project_id, name = S.project_name } or nil,
-    tc = { no = S.tc_no }, content = active.content }
-  return { doc = doc, sig = json.encode(doc), markers = active.markers or {}, pitches = {} }
+    tc = { no = S.tc_no }, content = active.content, exec = S.exec_auto and exec or nil }
+  return { doc = doc, sig = json.encode(doc), markers = active.markers or {}, pitches = {}, exec = exec }
 end }
 
 local clock = 100
 local net = { started = {} }
 function net:ready() return true end
 function net:start_sync(doc)
-  self.started[#self.started + 1] = { id = doc.project.id, content = doc.content, takeover = doc.takeover, drop_follow = doc.drop_follow }
+  self.started[#self.started + 1] = { id = doc.project.id, content = doc.content, takeover = doc.takeover, drop_follow = doc.drop_follow,
+    force_times = doc.force_times, exec = doc.exec }
 end
+function net:watch_times(seq) self.watched = seq end
 
 local song = songs.new({ settings = settings, project = project, net = net })
 local changes = 0
@@ -166,6 +169,69 @@ do
   eq(json.decode(A.ext["MA3TimecodeSync/settings"]).keep_follow["{M}"], nil, "auch im Projekt")
   answer({ ok = true, msg = "ok", unfollowed = { ["{N}"] = "30.1" } })
   eq(#song:unfollowed(), 0, "Marker mit ++: keine Nachfrage")
+  active.markers = nil
+  song:changed(clock)
+end
+
+---------------------------------------------------------------- Fade/Delay: Tabelle und Abweichung in MA
+do
+  local CT = protocol.OUT_FOLLOWS_IN
+  song.S.main.seq = 40
+  active.markers = { { id = "{M1}", name = "Eins", fade = 2, delay = 0 }, { id = "{M2}", name = "Zwei", fade = 1 }, { id = "{M3}", name = "Drei" } }
+  song:changed(clock)
+  frame()
+  eq(net.watched, 40, "fragt die Cue-Zeiten der Main-Sequenz ab")
+  net.connected = true
+  net.on_times({ seq = 40, cues = {
+    ["{M1}"] = { n = "1", f = { i = 5, o = CT }, d = { i = 0, o = CT }, b = { f = 2, d = 0 } },
+    ["{M2}"] = { n = "2", fn = "2.1", f = { i = 1, o = CT }, d = { i = 0, o = CT }, b = { f = 1 } },
+    ["{M3}"] = { n = "3", f = { i = 4, o = CT }, d = { i = 0, o = CT } } } })
+  local d = song:drifts()
+  check(#d == 1 and d[1].id == "{M1}" and d[1].name == "Eins", "eine Abweichung: Fade von Eins in MA geändert")
+  check(d[1].ma.fade.i == 5 and d[1].ma.delay == nil, "mit dem Wert aus MA, Delay unverändert")
+  check(song:cue_of("{M2}").n == "2" and song:cue_of("{M2}").fn == "2.1", "Cue und Follow-Cue aus MA")
+
+  local renamed
+  project.rename_markers = function(r, label)
+    renamed = { r = r, label = label }
+    local n = 0
+    for _ in pairs(r) do n = n + 1 end
+    return n
+  end
+  eq(song:adopt({ "{M1}", "{M3}" }), 1, "Übernehmen: nur der Marker mit Abweichung")
+  eq(renamed.r["{M1}"]("Eins /f2b ++"), "Eins /f5 ++", "Wert aus MA in Sekunden im Marker")
+  song:set_time("{M2}", "d", { n = 1, unit = "t" })
+  eq(renamed.r["{M2}"]("Zwei /f1"), "Zwei /f1 /d1t", "Tabelle schreibt den Befehl in den Marker")
+  song:set_time("{M2}", "f", false)
+  eq(renamed.r["{M2}"]("Zwei /f1 /d1t"), "Zwei /d1t", "leere Zelle entfernt die eigene Zeit")
+  song:write_times({ "{M1}" })
+  eq(net.started[#net.started].force_times[1], "{M1}", "In Cue schreiben: Sync mit force_times")
+  song:on_result({ ok = true, msg = "ok", times = { seq = 40, cues = {} } })
+  check(song:has_times() and #song:drifts() == 0, "Ergebnis des Syncs ersetzt die Zeiten")
+
+  net.on_times({ seq = 41, cues = { ["{M1}"] = { n = "9", f = { i = 5, o = CT }, b = { f = 2 } } } })
+  check(not song:has_times() and song:cue_of("{M1}") == nil, "Zeiten einer anderen Sequenz gelten nicht")
+  net.on_times({ seq = 40, cues = { ["{M1}"] = { n = "1", f = { i = 5, o = CT }, b = { f = 2 } } } })
+  song.S.main.enabled = false
+  eq(#song:drifts(), 0, "Main aus: keine Abweichung")
+  song.S.main.enabled = true
+  net.connected = false
+  eq(#song:drifts(), 0, "ohne Verbindung keine Abweichung")
+  net.connected = nil
+
+  -- Executors: nur mit "Sync + Executors", außer bei jedem Sync eingeschaltet
+  song.S.exec_page, song.S.exec_wing = 3, 2
+  song:changed(clock)
+  song:sync()
+  eq(net.started[#net.started].exec, nil, "Sync ohne Executors")
+  song:sync({ exec = true })
+  local ex = net.started[#net.started].exec
+  check(ex and ex.page == 3 and ex.wing == 2, "Sync + Executors: Page und Wing")
+  song.S.exec_auto = true
+  song:changed(clock)
+  song:sync()
+  eq(net.started[#net.started].exec.page, 3, "bei jedem Sync zuweisen")
+  song.S.exec_page, song.S.exec_auto, song.S.main.seq = nil, false, nil
   active.markers = nil
   song:changed(clock)
 end

@@ -24,7 +24,8 @@ Timecode-Workflow zwischen Reaper und grandMA3:
   Cue „more“ mit Fade 3 Takte, Delay 2 Beats und Follow-Cue; „/f2,6“ sind 2,6 Sekunden. Jeder Befehl ist ein eigenes
   Wort (davor ein Leerzeichen oder der Anfang des Namens). Die ältere Schreibweise mit `=` („/f=3t“) gilt weiter.
   Beats und Takte rechnet Reaper mit Tempo und Taktart an der Stelle des Markers in Sekunden um (6/8: ein Beat ist eine
-  Achtel).
+  Achtel). Fade und Delay lassen sich auch in der Tabelle im Tab *Main* eintragen; das Tool schreibt sie in den
+  Markernamen. Ändert jemand eine Zeit in MA, zeigt das Tool die Abweichung: *Übernehmen* oder *In Cue* schreiben.
 - **Art-Net-Timecode:** Reaper sendet beim Abspielen Art-Net-Timecode (OpTimeCode) und – optional – im Stopp jede
   Cursor-Position, sodass MA beim Springen in der Timeline mitgeht.
 - **Pro Song-Projekt:** Timecode, Main-Sequenz, Bumps, Live und Bildrate werden im jeweiligen Reaper-Projekt gespeichert;
@@ -114,10 +115,20 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
      oder *Eigener* (hh:mm:ss:ff). Weicht der Offset in MA vom TC-Start in Reaper ab, werden die Event-Zeiten passend
      verschoben. Die Sync-Meldung nennt den gesetzten Slot und Offset; ließ sich etwas nicht setzen, gibt es einen Hinweis.
    - **Executors in MA:** *Page* (0 = aus) und *Wing* (1–6). Darunter steht, wohin Main und Bumps kommen.
+     **Bei jedem Sync zuweisen** (Standard aus): Aus ändert ein normaler Sync keine Executors. Der Button
+     **Sync + Executors** sendet dann einen Sync und legt Main und Bumps auf die Page. An: jeder Sync weist zu.
 3. **Main** (Tab): Sequenz wählen (vorhanden oder neue Nummer) und Trigger Go+ oder Goto.
    **Fade** ist der Standard für jeden Main-Cue: *Unverändert* (MA behält seine Zeiten, nur Marker mit `/f` oder `/d`
    setzen Zeiten) oder ein Wert in *Sekunden*, *Beats* oder *Takte*; das Delay ist dann 0. Marker mit `/f` oder `/d`
-   haben eigene Zeiten. Die Spalte *Fade / Delay* zeigt die Zeiten je Marker, eigene hell, Standard grau.
+   haben eigene Zeiten.
+   **Tabelle:** Die Spalten *Fade* und *Delay* sind Eingabefelder. Eine Eingabe wie `2b`, `1t` oder `2,6` (Sekunden)
+   schreibt `/f…` bzw. `/d…` in den Markernamen (ein Undo-Schritt in REAPER). Ein leeres Feld entfernt die eigene Zeit,
+   dann gilt der Standard. Ohne eigene Zeit steht der Standard grau im Feld, bei *Unverändert* der Wert aus MA. Neben
+   Beats und Takten stehen die Sekunden. Die Spalte *Cue* zeigt die Cue-Nummer aus MA (mit Follow-Cue).
+   **Änderung in MA:** Das Tool fragt MA alle 2 s nach den Zeiten der Main-Cues. Hat jemand Fade oder Delay eines Cues in
+   MA geändert, steht der Wert aus MA orange in der Tabelle („MA 3,00 s“), und der Sync überschreibt ihn nicht. In der
+   Zeile: **Übernehmen** schreibt den Wert aus MA in Sekunden in den Marker; **In Cue** schreibt den Wert aus Reaper in
+   den Cue. Für alle Cues zugleich stehen dieselben Buttons unter der Statuszeile.
    **Fahnen** (Schalter neben *Fade*, Standard an) zeigt Fade und Delay auch in der Zeitleiste: als Regionen in einer
    eigenen Ruler-Lane „MA3 Fades“. Das Delay beginnt am Marker (dunkelgrau), der Fade folgt danach (türkis bei eigenen
    Zeiten, grau beim Standard). Die Lane ist gesperrt, damit man die Fahnen nicht versehentlich verschiebt. Das Script
@@ -193,7 +204,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   ID) werden nie automatisch geleert, weil sie zu jedem Projekt gehören können.
 - Gibt es für eine Sequenz einen eigenen Track und zusätzlich einen von Hand angelegten, wird nur der eigene befüllt.
 
-**Executors** (nur mit *Page* im Tab Timecode)
+**Executors** (nur mit *Page* im Tab Timecode, bei *Sync + Executors* oder mit *Bei jedem Sync zuweisen*)
 - Die Main-Sequenz liegt auf Executor 201 der Page, zwei hoch (belegt auch 301). Die Bumps liegen ab 101 nebeneinander,
   in der Reihenfolge ihrer Sequenznummern. Wing 2 beginnt bei 216/116, Wing 3 bei 231/131 usw. (15 Spalten je Wing).
 - Die Taste jedes Bumps bekommt seinen Trigger aus Reaper (Temp, Top, Flash, On, Off, Toggle, Go+, Goto; Swop heißt in
@@ -231,26 +242,35 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   + 0.01, sonst + 0.001 – frei und vor dem nächsten Cue. Der Follow-Cue ist über die Notiz `RS:<Marker-ID>+F`
   gekoppelt; Umbenennen ändert auch ihn. Fällt das „++“ weg, bleibt er stehen (verwaist). Im Timecode feuert nur der
   Haupt-Cue; der Follow-Cue läuft automatisch danach.
-- **Cue-Zeiten:** Fade und Delay gelten für In und Out (`Set Sequence … Cue … Property "CueFade" … "CueDelay" …`).
-  Das Plugin sendet den Befehl nur, wenn die Zeit in MA abweicht. Follow-Cues bekommen keine Zeiten aus Reaper.
-  „CueFade x“ setzt `CueInFade` = x und `CueOutFade` = „CueTiming“ (Out folgt In), „CueDelay“ ebenso (MA-Systemtest
-  `time_key_auto`, an der Konsole bestätigt). Das Plugin prüft In und erwartet Out = „CueTiming“ oder dieselbe Zahl;
-  ist Out in MA getrennt eingestellt, setzt der nächste Sync es zurück. Eine Warnung nennt die Werte, die MA meldet.
+- **Cue-Zeiten:** Fade und Delay gelten für In und Out (`Set Sequence … Cue … Property "CueFade" …`, ebenso
+  `"CueDelay"`, ein Befehl je Zeit: MA übernimmt nur das erste Paar eines `Set … Property`).
+  Follow-Cues bekommen keine Zeiten aus Reaper. „CueFade x“ setzt `CueInFade` = x und `CueOutFade` = „CueTiming“ (Out
+  folgt In), „CueDelay“ ebenso (MA-Systemtest `time_key_auto`, an der Konsole bestätigt). Eine Zeit gilt als gleich,
+  wenn In = x ist und Out „CueTiming“ oder ebenfalls x. Eine Warnung nennt die Werte, die MA meldet, wenn MA nicht setzt.
+- **Wer hat geändert?** Die Cue-Notiz merkt sich die zuletzt geschriebenen Zeiten: `RS:<Marker-ID> F2.5 D0`. Je Zeit
+  entscheidet `protocol.time_action` (Plugin und Script gleich):
+  - Wert in MA = Wert aus Reaper: nichts senden, Notiz nachziehen (auch nach *Übernehmen*).
+  - Wert in MA = Notiz (nur Reaper hat geändert) oder keine Notiz (neuer Cue, ältere Version): Reaper schreibt.
+  - Wert in MA ≠ Notiz (in MA geändert, auch wenn Reaper ebenfalls geändert hat): bleibt stehen, Reaper zeigt die
+    Abweichung. *In Cue* sendet den Sync mit `force_times` und schreibt trotzdem.
+  Die Sync-Meldung zählt solche Cues („1 Cue in MA geändert, nicht überschrieben“).
 - Marker, deren Name mit `#` beginnt, werden ignoriert (abschaltbar).
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (612 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
+- Unit-Tests: `lua tests/run.lua` (697 Checks), einzeln z. B. `lua tests/run.lua plugin_test`:
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
-    Prüfung des Plugins)
+    Prüfung des Plugins), Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
   - `artnet_test`: Art-Net-Paket, Stream ID, 24/25/30 fps, 29,97 Drop-Frame, gebrochene Bildraten aus Reaper, Sender
-  - `protocol_test`: SHA-256/HMAC-Prüfvektoren, Schlüssel, Wiederholungsschutz, Teilen und Zusammensetzen, Plugin-Kopie
+  - `protocol_test`: SHA-256/HMAC-Prüfvektoren, Schlüssel, Wiederholungsschutz, Teilen und Zusammensetzen, Plugin-Kopie,
+    Regel „wer hat die Cue-Zeit geändert“
   - `plugin_test`: Plugin gegen nachgebaute MA-API (`tests/ma_mock.lua`): Cues, Tracks, Namen, Tags, TC-Slot, Besitz,
-    Eingabeprüfung, Server, Dialog, Macros, Transport, leer gebliebene Tracks, abgelehntes Cue-Ziel, Follow-Cue löschen
+    Eingabeprüfung, Server, Dialog, Macros, Transport, leer gebliebene Tracks, abgelehntes Cue-Ziel, Follow-Cue löschen,
+    Cue-Zeiten mit Notiz: Reaper ändert, MA ändert, beide ändern, überschreiben, übernehmen, alte Notiz, MA setzt nicht
   - `net_test`: Reaper-Netzwerkmodul gegen das Plugin, mit und ohne Schlüssel, 300 Marker, Listen, falsche Version,
-    Sendefehler
+    Sendefehler, Abfrage der Cue-Zeiten (alle 2 s, nicht während eines Syncs, veraltete Antwort verworfen)
   - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs: Tab-Wechsel, Live, Kopie, Altprojekt, Konflikt,
-    Nachfrage zum Follow-Cue
+    Nachfrage zum Follow-Cue, Abweichung in MA, Übernehmen, In Cue, Tabelle, Executors nur mit Button
   - `flags_test`: Fade-Fahnen gegen nachgebaute Lane- und Regionen-API: Plan aus Markern, eigene Lane, nur Abweichungen
     ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER
 - Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
@@ -259,7 +279,10 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   die eigene REAPER-Einrichtung bleibt unberührt). Prüft auch, dass der Art-Net-Schalter bei jeder Zeit gleich breit
   bleibt: Die Schrift hat verschieden breite Ziffern („11“ 12 px, „00“ 16 px), darum steht die Zeit in festen Zellen.
   Prüft auch die Fade-Fahnen im echten REAPER: sechs Fahnen an den erwarteten Stellen (120 BPM 4/4), fünf Marker
-  unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt.
+  unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt. Executors ohne Button nicht im Dokument;
+  Abweichung in MA erkannt; Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt).
+- REAPER 7.79 (isolierte Instanz): `SetProjectMarkerByIndex2` benennt einen Marker um und behält GUID, Position und
+  Farbe; im Undo-Block entsteht ein Undo-Schritt.
 - REAPER 7.79 (isolierte Instanz), Ruler-Lane-API gemessen: Lanes ab 0, `RULER_LANE_ORDER:<Anzahl>` = -1 hängt eine
   Lane an, `AddRegionOrMarker` + `I_LANENUMBER` legt Regionen hinein (auch in eine gesperrte Lane), kein Undo-Punkt.
 - Reaper (isolierte Instanz, AMG-Projekt): Art-Net im Stopp bei Cursor-Sprüngen je ein Paket, beim Abspielen ein Paket
@@ -281,6 +304,12 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Height 2 wächst nach oben (201 → 301), auch über belegte Felder, und MA legt auf 301 einen leeren Executor an. Danach
   das echte Plugin (apply) in onPC: Main 201 zwei hoch, Tasten Temp/Swap/Flash, fremder Executor bleibt, zweiter Sync
   ohne Änderung, nicht mehr gebrauchter Executor gelöst.
+- onPC 2.5.1.1 (Test-Show ReaperSyncOwnerTest, MA-Net nur auf lo0) mit dem echten Plugin 4.6.0 (apply, Sequenz 950):
+  Notiz `RS:<ID> F1.5 D0.5`; in MA geändert (nur `CueInFade`, Out bleibt „CueTiming“, und per `CueFade`) erkannt und
+  nicht überschrieben („2 Cues in MA geändert“); Abfrage `times` als JSON (311 Bytes) meldet die Abweichung;
+  `force_times` schreibt; übernommener Wert ohne Befehl; Executors nur mit `exec`. Gemessen: `Set Sequence 950 Cue 1
+  Property "CueFade" 0.7 "CueDelay" 0.3` setzt nur das Fade, zwei Befehle mit „;“ in einem `Cmd` setzen nichts.
+  Darum sendet das Plugin ab 4.6.0 einen Befehl je Zeit (vorher fehlte das Delay, wenn Fade und Delay zugleich neu waren).
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt
@@ -343,7 +372,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 - Reaper lädt die Sequenz- und Timecode-Listen nur neu, wenn MA Namen oder Besitzer geändert hat, sonst höchstens alle
   30 s.
 
-## Protokoll (v5)
+## Protokoll (v6)
 
 Eine Quelle für beide Seiten: `reaper/ma3ts/protocol.lua`. Das Plugin enthält diese Datei unverändert;
 `lua tools/embed_shared.lua` schreibt sie nach jeder Änderung ins Plugin (`installer/build_pkg.sh` macht das auch),
@@ -357,18 +386,20 @@ Unvollständige Nachrichten verwirft er nach 20 s.
 |---|---|
 | Mit Schlüssel | jedes Paket als `RS1 <HMAC-SHA256 hex> <JSON>`, im JSON zusätzlich `s` (Sitzung Absender), `c` (Zähler), `p` (Sitzung Empfänger) |
 | MA → Reaper | `{"t":"auth","reason":"key_required"\|"bad_key"}` ohne Signatur, nur als Antwort auf ein hello mit falschem oder fehlendem Schlüssel |
-| Reaper → MA | `{"t":"hello","v":5}` alle 2 s |
-| MA → Reaper | `{"t":"hello","v":5,"show":…,"ma":…,"plugin":…}`; passt `v` nicht, zeigt Reaper „MA-Plugin … passt nicht“ |
+| Reaper → MA | `{"t":"hello","v":6}` alle 2 s |
+| MA → Reaper | `{"t":"hello","v":6,"show":…,"ma":…,"plugin":…}`; passt `v` nicht, zeigt Reaper „MA-Plugin … passt nicht“ |
 | Reaper → MA | `{"t":"list","what":"seq"|"tc","from":n}` |
 | MA → Reaper | `{"t":"list","what":…,"items":[[nr,name,projekt-id,projekt],…],"next":n}` (`next` fehlt auf der letzten Seite) |
 | Reaper → MA | `{"t":"sync","id":…,"doc":{…}}` (Sync-Dokument unten) |
-| MA → Reaper | `{"t":"missing","id":…,"parts":[…]}` oder `{"t":"result","id":…,"ok":…,"msg":…,"cues":{id:nr},"warnings":[…],"lists_changed":true}` |
+| MA → Reaper | `{"t":"missing","id":…,"parts":[…]}` oder `{"t":"result","id":…,"ok":…,"msg":…,"times":{…},"warnings":[…],"lists_changed":true}` |
+| Reaper → MA | `{"t":"times","id":…,"seq":39}` alle 2 s (nur lesen) |
+| MA → Reaper | `{"t":"times","id":…,"seq":39,"cues":{"<Marker-ID>":{"n":"4","fn":"4.1","f":{"i":2,"o":"CueTiming"},"d":{"i":0,"o":"CueTiming"},"b":{"f":2,"d":0}}}}` (`b` = Werte aus der Cue-Notiz); dasselbe steht im Ergebnis eines Syncs unter `times` |
 | MA → Reaper | `{"t":"transport","cmd":"playpause"|"forward"|"back"}` (aus den Reaper-Macros; Reaper nimmt nur Pakete vom MA-Port an) |
 
 Sync-Dokument:
 
 ```json
-{ "v": 5,
+{ "v": 6,
   "project": { "id": "{GUID}", "name": "Opening" }, "tag": "Opening",
   "tc":   { "no": 2, "name": "Opening", "offset": 10800, "duration": 262 },
   "main": { "seq": 39, "name": "Main - Opening", "trigger": "Go+",
@@ -377,6 +408,10 @@ Sync-Dokument:
              { "seq": 49, "ev": [ [203.342, "Temp", 1], [203.787, "Temp", 0] ] },
              { "seq": 60, "cue": 3, "ev": [ [10.0, "Goto", 1] ] } ] }
 ```
+
+Marker können `fade` und `delay` (Sekunden) tragen. Für einen Sync kommen dazu: `takeover`, `force_names`,
+`drop_follow` (Marker-IDs), `force_times` (Marker-IDs: Zeiten auch über eine Änderung in MA schreiben) und
+`exec` (`{"page":3,"wing":1}`, nur bei *Sync + Executors* oder *Bei jedem Sync zuweisen*).
 
 ## Dateien
 
@@ -387,7 +422,7 @@ reaper/ma3ts/settings.lua     Einstellungen je Song (im Projekt) und global; Kop
 reaper/ma3ts/project.lua      Reaper-Projekt lesen (Marker, Noten, TC-Start) → Sync-Dokument
 reaper/ma3ts/core.lua         Song → Sync-Dokument (ohne Reaper-API)
 reaper/ma3ts/protocol.lua     Protokoll beider Seiten: Version, Vokabular, Schlüssel, Teilen (Kopie im Plugin)
-reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung)
+reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung, Abfrage der Cue-Zeiten)
 reaper/ma3ts/artnet.lua       Art-Net-Timecode: Paket und Sender
 reaper/ma3ts/json.lua         rxi/json.lua (MIT), identisch mit der MA-Version
 grandma3/ReaperSync.xml|.lua  grandMA3-Plugin (UDP-Server, Cues, Tracks)

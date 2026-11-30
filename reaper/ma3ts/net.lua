@@ -1,9 +1,9 @@
 -- ma3ts/net.lua
 -- UDP-Client zum grandMA3-Plugin "ReaperSync". Nachrichten und Schlüssel: ma3ts/protocol.lua.
 --
---   Reaper → MA: hello | list {what, from} | sync {id, doc} | Teile
+--   Reaper → MA: hello | list {what, from} | sync {id, doc} | times {id, seq} | Teile
 --   MA → Reaper: hello {v, show, ma, plugin} | list {what, from, items, next} | missing {id, parts}
---                | result {id, ok, msg, ...} | transport {cmd} | auth {reason} | Teile
+--                | result {id, ok, msg, times, ...} | times {id, seq, cues} | transport {cmd} | auth {reason} | Teile
 --
 -- Nicht blockierend: poll() läuft in der defer-Schleife.
 
@@ -18,6 +18,7 @@ M.SYNC_RETRY = 2.5
 M.SYNC_TRIES = 4
 M.LIST_RETRY = 1.5
 M.LIST_REFRESH = 30 -- s: nach einem Sync die Listen spätestens dann neu laden, auch ohne gemeldete Änderung
+M.TIMES_EVERY = 2.0 -- s: Cue-Zeiten der Main-Sequenz abfragen (eine Änderung in MA meldet sonst niemand)
 
 M.LISTS = { "tc", "seq" }
 
@@ -63,7 +64,8 @@ function M.new(socket, clock)
     list_state = {},        -- what → {from, asked, done}
     lists_at = -1,
     sync = nil,             -- laufender Sync: {id, parts, started, sent, tries}
-    on_result = nil, on_transport = nil,
+    times_seq = nil, times_req = nil, times_at = -1, -- Abfrage der Cue-Zeiten (watch_times)
+    on_result = nil, on_transport = nil, on_times = nil,
     auth = protocol.session("", tostring(clock())),
     peer_sid = nil,
     inbox = protocol.assembler(),
@@ -145,9 +147,18 @@ local function send_all(self)
   send_parts(self, all)
 end
 
+-- Cue-Zeiten dieser Main-Sequenz alle TIMES_EVERY Sekunden abfragen (nil = keine). Antwort über
+-- on_times({seq=, cues=}); während eines Syncs keine Abfrage, das Ergebnis des Syncs bringt die Zeiten mit.
+function M:watch_times(seq)
+  if seq ~= self.times_seq then self.times_seq, self.times_req, self.times_at = seq, nil, -1 end
+end
+
+local function new_id() return string.format("%08x", math.random(0, 0x7fffffff)) end
+
 -- Ergebnis über on_result: die Antwort von MA oder {ok=false, timeout=true, msg} nach SYNC_TRIES Versuchen
 function M:start_sync(doc)
-  local id = string.format("%08x", math.random(0, 0x7fffffff))
+  local id = new_id()
+  self.times_req = nil -- eine Antwort von vor dem Sync wäre veraltet
   local parts = protocol.split(self.auth, json, { t = "sync", id = id, doc = doc }, self.peer_sid)
   self.sync = { id = id, parts = parts, started = self.clock(), sent = self.clock(), tries = 1 }
   send_all(self)
@@ -156,6 +167,7 @@ end
 local function finish_sync(self, res)
   local s = self.sync
   self.sync = nil
+  self.times_at = self.clock()
   res.duration = self.clock() - s.started
   -- MA meldet geänderte Listen; Änderungen von Hand in MA meldet niemand, deshalb auch nach LIST_REFRESH
   if res.lists_changed or self.clock() - self.lists_at > M.LIST_REFRESH then self:refresh_lists() end
@@ -190,6 +202,9 @@ function M:handle(msg, from_ip, from_port)
     send_parts(self, msg.parts or {})
   elseif t == "result" and self.sync and msg.id == self.sync.id then
     finish_sync(self, msg)
+  elseif t == "times" and self.times_req and msg.id == self.times_req then
+    self.times_req = nil
+    if self.on_times then self.on_times({ seq = msg.seq, cues = msg.cues or {} }) end
   elseif t == "transport" then
     -- nur vom eingetragenen MA-Plugin (MA-IP und MA-Port)
     if from_ip == self.ip and from_port == self.port and self.on_transport then self.on_transport(msg.cmd) end
@@ -219,6 +234,10 @@ function M:poll()
     self:send({ t = "hello", v = protocol.VERSION })
   end
   if self.connected and now - self.last_rx > M.TIMEOUT then self.connected = false end
+  if self.connected and self.times_seq and not self.sync and now - self.times_at >= M.TIMES_EVERY then
+    self.times_at, self.times_req = now, new_id()
+    self:send({ t = "times", id = self.times_req, seq = self.times_seq })
+  end
   if self.connected then
     for _, what in ipairs(M.LISTS) do
       local st = self.list_state[what]

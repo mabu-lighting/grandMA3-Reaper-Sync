@@ -208,11 +208,12 @@ _G.Cmd = function(c)
     for _, q in ipairs(MA.seqs[tonumber(tno2)].kids) do
       if q.no == math.floor(tonumber(tcue) * 1000 + 0.5) then
         local part = q.kids[1].props
-        for k, v in tprops:gmatch('"(%w+)" ([%d%.]+)') do
-          -- wie MA: In bekommt den Wert, Out folgt In ("CueTiming")
-          if k == "CueFade" then part.CueInFade, part.CueOutFade = tonumber(v), "CueTiming" end
-          if k == "CueDelay" then part.CueInDelay, part.CueOutDelay = tonumber(v), "CueTiming" end
-        end
+        -- wie MA (onPC 2.5.1.1 gemessen): nur das erste Paar gilt; In bekommt den Wert, Out folgt In ("CueTiming")
+        local k, v = tprops:match('^"(%w+)" ([%d%.]+)')
+        if k == "CueFade" then part.CueInFade, part.CueOutFade = tonumber(v), "CueTiming" end
+        if k == "CueDelay" then part.CueInDelay, part.CueOutDelay = tonumber(v), "CueTiming" end
+        if k == "CueInFade" then part.CueInFade = tonumber(v) end
+        if k == "CueInDelay" then part.CueInDelay = tonumber(v) end
       end
     end
   end

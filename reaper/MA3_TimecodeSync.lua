@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.5.0
+-- @version 4.6.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -296,7 +296,7 @@ end
 
 local S, R, G
 local edited = false
-local ui = { tab = 1, show_warn = false, gen = -1, buf = {} }
+local ui = { tab = 1, show_warn = false, gen = -1, buf = {}, cell = {} }
 
 -- Text-Eingabe, die erst beim Verlassen des Felds übernommen wird. Puffer in ui.buf,
 -- bei einem Projektwechsel alle neu befüllt. Gibt (übernehmen?, Text) zurück.
@@ -512,6 +512,26 @@ local function follow_prompt()
   end
 end
 
+-- Fade/Delay in MA geändert: alle übernehmen oder alle wieder aus Reaper schreiben (einzeln: Tabelle im Tab Main)
+local function drift_prompt()
+  if S._pending then return end
+  local drifts = song:drifts()
+  if #drifts == 0 then return end
+  local ids = {}
+  for i, d in ipairs(drifts) do ids[i] = d.id end
+  status_dot(C.warn)
+  ImGui.Text(ctx, #drifts == 1 and string.format('"%s": Fade/Delay in MA geändert', drifts[1].name)
+    or string.format("%d Cues: Fade/Delay in MA geändert", #drifts))
+  ImGui.SameLine(ctx, 0, 12)
+  if ImGui.SmallButton(ctx, "Übernehmen##adopt_all") then song:adopt(ids); edited = true end
+  hint("Schreibt die Werte aus MA in die Marker (in Sekunden).")
+  ImGui.SameLine(ctx)
+  ImGui.BeginDisabled(ctx, not song:can_sync())
+  if ImGui.SmallButton(ctx, "In Cues schreiben##write_all") then song:write_times(ids) end
+  ImGui.EndDisabled(ctx)
+  hint("Schreibt die Werte aus Reaper in die Cues und ersetzt die Werte aus MA.")
+end
+
 local function sync_card()
   local vis = card_begin("sync")
   if vis then
@@ -544,6 +564,7 @@ local function sync_card()
     ImGui.Spacing(ctx)
     status_line()
     follow_prompt()
+    drift_prompt()
   end
   card_end(vis)
 end
@@ -551,13 +572,6 @@ end
 local FADE_UNITS = { { "keep", "Unverändert" }, { "s", "Sekunden" }, { "b", "Beats" }, { "t", "Takte" } }
 
 local num_text = core.num_text
-
--- "1,00 s" oder "2b = 1,00 s"
-local function time_text(spec, sec)
-  local s = string.format("%.2f s", sec):gsub("%.", ",")
-  if spec.unit == "s" then return s end
-  return core.spec_text(spec) .. " = " .. s
-end
 
 -- Schalter für die Fade-Fahnen (ma3ts.flags) am Ende der Fade-Zeile
 local function flags_switch()
@@ -595,6 +609,51 @@ local function fade_row()
   flags_switch()
 end
 
+-- Fade- und Delay-Zellen der Marker-Tabelle
+local TIME_CELL_W = 136
+local TIME_CELLS = { { key = "fade", short = "f", spec = "fade_spec" }, { key = "delay", short = "d", spec = "delay_spec" } }
+
+local function sec_text(x) return (string.format("%.2f s", x):gsub("%.", ",")) end
+
+-- Wert aus MA {i=, o=}: "3,00 s", mit eigenem Out "3,00 s / Out 5,00 s", Timing-Master mit Namen
+local function ma_text(v)
+  local function one(x) return type(x) == "number" and sec_text(x) or tostring(x or "?") end
+  local txt = one(v.i)
+  local out_same = v.o == nil or v.o == protocol.OUT_FOLLOWS_IN
+    or (type(v.o) == "number" and type(v.i) == "number" and math.abs(v.o - v.i) <= protocol.TIME_EPS)
+  return out_same and txt or (txt .. " / Out " .. one(v.o))
+end
+
+-- {n=2, unit="b"} → "2b", Sekunden "2,6s": so wie man es eintippt
+local function cell_text(spec) return num_text(spec.n) .. spec.unit end
+
+-- Eingabefeld: zeigt die eigene Zeit des Markers ("2b"), sonst als Platzhalter den Standard oder den Wert aus MA.
+-- Daneben die Sekunden, bei einer Änderung in MA deren Wert. Eine Eingabe schreibt "/f…" bzw. "/d…" in den Marker.
+local function time_cell(m, tk, ma_now, ma_drift)
+  local own, spec, sec = m["own_" .. tk.short], m[tk.spec], m[tk.key]
+  local placeholder = spec and cell_text(spec) or (ma_now and ma_text(ma_now)) or "–"
+  local id = tk.short .. m.id
+  ImGui.SetNextItemWidth(ctx, 52)
+  local _, txt = ImGui.InputTextWithHint(ctx, "##" .. tk.short, placeholder, ui.cell[id] or (own and cell_text(spec) or ""))
+  local done = ImGui.IsItemDeactivatedAfterEdit(ctx)
+  ui.cell[id] = ImGui.IsItemActive(ctx) and txt or nil
+  if not own then hint(spec and "Standard aus den Einstellungen. Eigene Zeit eintragen: 2b, 1t, 2,6"
+    or "In MA unverändert. Eigene Zeit eintragen: 2b, 1t, 2,6") end
+  if done then
+    local new = core.parse_spec(txt)
+    local same = own and new and cell_text(new) == cell_text(spec)
+    if new ~= nil and (new or own) and not same then song:set_time(m.id, tk.short, new); edited = true end
+  end
+  ImGui.SameLine(ctx, 0, 6)
+  ImGui.AlignTextToFramePadding(ctx)
+  if ma_drift then
+    ImGui.TextColored(ctx, C.warn, "MA " .. ma_text(ma_drift))
+    hint("In MA geändert. Reaper: " .. (sec and sec_text(sec) or "–"))
+  elseif sec and spec.unit ~= "s" then
+    text_dim(sec_text(sec))
+  end
+end
+
 local function tab_main()
   ImGui.SetCursorPosY(ctx, ImGui.GetCursorPosY(ctx) + 4)
   local c1, en = switch("main_en", S.main.enabled, "Aktiv")
@@ -616,36 +675,52 @@ local function tab_main()
     text_dim("Keine Marker im Projekt")
     return
   end
-  local flags = ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY | ImGui.TableFlags_BordersInnerH | ImGui.TableFlags_PadOuterX
-  if ImGui.BeginTable(ctx, "markers", 4, flags, 0, -ImGui.GetTextLineHeightWithSpacing(ctx) - 4) then
+  local drift = {}
+  for _, d in ipairs(song:drifts()) do drift[d.id] = d.ma end
+  local tflags = ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY | ImGui.TableFlags_BordersInnerH | ImGui.TableFlags_PadOuterX
+  if ImGui.BeginTable(ctx, "markers", 5, tflags, 0, -ImGui.GetTextLineHeightWithSpacing(ctx) - 4) then
     ImGui.TableSetupScrollFreeze(ctx, 0, 1)
     ImGui.TableSetupColumn(ctx, "Timecode", ImGui.TableColumnFlags_WidthFixed, 100)
     ImGui.TableSetupColumn(ctx, "Marker", ImGui.TableColumnFlags_WidthStretch)
-    ImGui.TableSetupColumn(ctx, "Fade / Delay", ImGui.TableColumnFlags_WidthFixed, 190)
+    ImGui.TableSetupColumn(ctx, "Fade", ImGui.TableColumnFlags_WidthFixed, TIME_CELL_W)
+    ImGui.TableSetupColumn(ctx, "Delay", ImGui.TableColumnFlags_WidthFixed, TIME_CELL_W)
     ImGui.TableSetupColumn(ctx, "Cue", ImGui.TableColumnFlags_WidthFixed, 70)
     ImGui.TableHeadersRow(ctx)
-    local cues = song.result and song.result.cues or {}
     local rate = artnet.rate_for(R.fps)
+    local known = song:has_times()
     for _, m in ipairs(R.markers) do
+      local cue, ma = song:cue_of(m.id), drift[m.id]
+      ImGui.PushID(ctx, m.id)
       ImGui.TableNextRow(ctx)
-      ImGui.TableNextColumn(ctx); text_dim(artnet.text(m.t + R.offset, rate))
-      ImGui.TableNextColumn(ctx); ImGui.Text(ctx, m.name)
+      ImGui.TableNextColumn(ctx); ImGui.AlignTextToFramePadding(ctx); text_dim(artnet.text(m.t + R.offset, rate))
+      ImGui.TableNextColumn(ctx); ImGui.AlignTextToFramePadding(ctx); ImGui.Text(ctx, m.name)
       if m.follow then
         ImGui.SameLine(ctx)
         ImGui.TextColored(ctx, C.accent, "+ Follow")
       end
-      ImGui.TableNextColumn(ctx)
-      local parts = {}
-      if m.fade then parts[#parts + 1] = "F " .. time_text(m.fade_spec, m.fade) end
-      if m.delay and m.delay > 0 then parts[#parts + 1] = "D " .. time_text(m.delay_spec, m.delay) end
-      local txt = #parts > 0 and table.concat(parts, "  ") or "–"
-      if m.own_times then ImGui.Text(ctx, txt) else text_dim(txt) end
-      ImGui.TableNextColumn(ctx)
-      if cues[m.id] then ImGui.Text(ctx, cues[m.id]) else text_dim("neu") end
+      if ma then -- der Wert aus MA steht orange in der Zeit-Spalte
+        ImGui.PushStyleColor(ctx, ImGui.Col_Text, C.warn)
+        if ImGui.SmallButton(ctx, "Übernehmen") then song:adopt({ m.id }); edited = true end
+        ImGui.PopStyleColor(ctx)
+        hint("In MA geändert. Schreibt den Wert aus MA in den Marker (in Sekunden).")
+        ImGui.SameLine(ctx)
+        ImGui.BeginDisabled(ctx, not song:can_sync())
+        if ImGui.SmallButton(ctx, "In Cue") then song:write_times({ m.id }) end
+        ImGui.EndDisabled(ctx)
+        hint("In MA geändert. Schreibt den Wert aus Reaper in den Cue und ersetzt den Wert aus MA.")
+      end
+      for _, tk in ipairs(TIME_CELLS) do
+        ImGui.TableNextColumn(ctx)
+        time_cell(m, tk, cue and cue[tk.short], ma and ma[tk.key])
+      end
+      ImGui.TableNextColumn(ctx); ImGui.AlignTextToFramePadding(ctx)
+      if cue then ImGui.Text(ctx, cue.n and (cue.n .. (cue.fn and (" → " .. cue.fn) or "")) or "?")
+      else text_dim(known and "neu" or "–") end
+      ImGui.PopID(ctx)
     end
     ImGui.EndTable(ctx)
   end
-  ImGui.TextColored(ctx, C.faint, "Marker \"Name /f2b /d1t ++\": Fade 2 Beats, Delay 1 Takt, Follow-Cue  ·  /f2,6 = 2,6 s")
+  ImGui.TextColored(ctx, C.faint, "Fade/Delay: 2b = 2 Beats, 1t = 1 Takt, 2,6 = Sekunden, leer = Standard  ·  im Marker: \"Name /f2b /d1t ++\"")
 end
 
 local function trigger_combo(id, current)
@@ -804,6 +879,19 @@ local function tab_timecode()
     text_dim(exec_preview())
     ImGui.SetCursorPosX(ctx, x0 + LABEL_W)
     text_dim("Tasten der Bumps wie ihr Trigger. Fremd belegte Executors bleiben unverändert.")
+    ImGui.SetCursorPosX(ctx, x0 + LABEL_W)
+    local y = ImGui.GetCursorPosY(ctx)
+    local fh = ImGui.GetFrameHeight(ctx)
+    ImGui.SetCursorPosY(ctx, y + (fh - SWITCH_H) / 2)
+    local c22, auto = switch("ex_auto", S.exec_auto, "Bei jedem Sync zuweisen")
+    if c22 then S.exec_auto = auto; edited = true end
+    hint("Aus: Sync ändert keine Executors. Zuweisen nur mit „Sync + Executors“.")
+    if not S.exec_auto then
+      ImGui.SameLine(ctx, 0, 18)
+      ImGui.SetCursorPosY(ctx, y)
+      if primary_button("Sync + Executors", 170, fh, song:can_sync()) then song:sync({ exec = true }) end
+      hint("Sendet einen Sync und legt dabei Main und Bumps auf die Executors dieser Page.")
+    end
   end
 
   section("Art-Net senden")

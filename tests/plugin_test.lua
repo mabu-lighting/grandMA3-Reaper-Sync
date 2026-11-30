@@ -31,7 +31,10 @@ do
   local r = P.apply(doc)
   eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
   eq(cues_of(MA.seqs[40]), "1:TC Start:RS:{A} 2:small swall:RS:{B} 3:Beat:RS:{C}", "Main-Cues mit Notiz")
-  eq(r.cues["{B}"], "2", "Cue-Nummer zurückgemeldet")
+  eq(r.times.seq, 40, "Cue-Zeiten der Main-Sequenz zurückgemeldet")
+  eq(r.times.cues["{B}"].n, "2", "Cue-Nummer zurückgemeldet")
+  check(r.times.cues["{B}"].f.i == 0 and r.times.cues["{B}"].f.o == "CueTiming" and r.times.cues["{B}"].b == nil,
+    "Fade aus MA, ohne Zeiten aus Reaper keine Notiz dazu")
   local tc = MA.tcs[60]
   eq(tc.props.AutoStop, "No", "Auto Stop aus den Store Preferences des Users")
   eq(tc.props.SwitchOff, "Keep Playbacks", "Switch Off aus den Store Preferences des Users")
@@ -78,7 +81,7 @@ do
   local f
   for _, c in ipairs(main.kids) do if c.no == 2100 then f = c end end
   eq(f and f.props.TrigType, "Follow", "Trigger Follow gesetzt")
-  eq(r.cues["{B}"], "2 → 2.1", "Rückmeldung Cue + Follow")
+  check(r.times.cues["{B}"].n == "2" and r.times.cues["{B}"].fn == "2.1", "Rückmeldung Cue + Follow-Cue")
   eq(#r.warnings, 0, "keine Hinweise")
   local n = #main.kids
   P.apply(doc)
@@ -751,36 +754,95 @@ do
     { id = "{C}", name = "Drop", t = 8, fade = 2 } }
   local doc = { tc = { no = 72, name = "T", offset = 0, duration = 20 }, main = { seq = 30, trigger = "Go+", markers = markers } }
   local function sets() local n = 0 for _, c in ipairs(MA.cmds) do if c:find("^Set Sequence") then n = n + 1 end end return n end
-  local function part(no) for _, c in ipairs(main.kids) do if c.no == no * 1000 then return c.kids[1].props end end end
+  local function cue(no) for _, c in ipairs(main.kids) do if c.no == no * 1000 then return c end end end
+  local function part(no) return cue(no).kids[1].props end
+  local function action(r, id, what)
+    local e = r.times.cues[id]
+    local short = what == "fade" and "f" or "d"
+    local m = { ["{A}"] = markers[1], ["{B}"] = markers[2], ["{C}"] = markers[3] }
+    return protocol.time_action(m[id][what], e[short], e.b and e.b[short])
+  end
   local r = P.apply(doc)
   local b, c = part(2), part(3)
   check(b.CueInFade == 1.5 and b.CueOutFade == "CueTiming" and b.CueInDelay == 0.5 and b.CueOutDelay == "CueTiming",
     "Chorus: Fade 1,5 s, Delay 0,5 s, Out folgt In")
   check(c.CueInFade == 2 and c.CueInDelay == 0, "Drop: nur Fade gesetzt")
   eq(part(1).CueInFade, 0, "Intro ohne Zeiten unverändert")
-  eq(sets(), 2, "je Cue mit Zeiten ein Befehl")
+  eq(sets(), 3, "ein Befehl je Zeit: MA übernimmt nur das erste Paar je Befehl")
   eq(r.stats.main.timed, 2, "Zählung")
   eq(#r.warnings, 0, "ohne Hinweis")
+  eq(cue(2).props.Note, "RS:{B} F1.5 D0.5", "Cue-Notiz merkt sich die geschriebenen Zeiten")
+  eq(cue(3).props.Note, "RS:{C} F2", "nur das Fade verwaltet")
+  eq(cue(1).props.Note, "RS:{A}", "ohne Zeiten bleibt die Notiz kurz")
+  eq(r.times.cues["{B}"].b.f, 1.5, "Rückmeldung: zuletzt geschriebenes Fade")
   P.apply(doc)
-  eq(sets(), 2, "gleiche Zeiten: kein neuer Befehl (Live)")
+  eq(sets(), 3, "gleiche Zeiten: kein neuer Befehl (Live)")
+
+  -- Reaper ändert, MA unverändert: schreiben
   markers[2].fade = 3
-  P.apply(doc)
-  eq(sets(), 3, "geänderte Zeit: ein Befehl")
+  r = P.apply(doc)
+  eq(sets(), 4, "geänderte Zeit in Reaper: ein Befehl")
   eq(part(2).CueInFade, 3, "neues Fade")
   check(MA.cmds[#MA.cmds]:find('Property "CueFade" 3$'), "nur das geänderte Fade gesendet: " .. MA.cmds[#MA.cmds])
-  part(2).CueOutFade = 7 -- in MA getrennt: Out mit eigener Zeit
+  eq(cue(2).props.Note, "RS:{B} F3 D0.5", "Notiz mit dem neuen Fade")
+  eq(action(r, "{B}", "fade"), "same", "danach keine Abweichung")
+
+  -- in MA geändert (Out getrennt, dann In): bleibt stehen, Reaper sieht die Abweichung
+  part(2).CueOutFade = 7
+  r = P.apply(doc)
+  eq(sets(), 4, "Out in MA getrennt eingestellt: kein Befehl")
+  eq(part(2).CueOutFade, 7, "Wert aus MA bleibt")
+  eq(r.stats.main.drifted, 1, "eine Abweichung gezählt")
+  check(r.msg:find("1 Cue in MA geändert, nicht überschrieben", 1, true), "Meldung nennt die Abweichung: " .. r.msg)
+  eq(action(r, "{B}", "fade"), "drift", "Reaper erkennt die Abweichung beim Fade")
+  eq(action(r, "{B}", "delay"), "same", "Delay unverändert")
+  part(2).CueOutFade, part(2).CueInFade = "CueTiming", 4
+  markers[2].fade = 2.5 -- beide geändert: MA gewinnt, bis jemand entscheidet
+  r = P.apply(doc)
+  eq(sets(), 4, "beide geändert: kein Befehl")
+  eq(action(r, "{B}", "fade"), "drift", "Abweichung bleibt sichtbar")
+  eq(cue(2).props.Note, "RS:{B} F3 D0.5", "Notiz unverändert")
+
+  -- "In Cue schreiben": force_times
+  doc.force_times = { "{B}" }
+  r = P.apply(doc)
+  doc.force_times = nil
+  eq(sets(), 5, "überschreiben: ein Befehl")
+  eq(part(2).CueInFade, 2.5, "Wert aus Reaper in MA")
+  eq(cue(2).props.Note, "RS:{B} F2.5 D0.5", "Notiz mit dem geschriebenen Wert")
+  eq(action(r, "{B}", "fade"), "same", "keine Abweichung mehr")
+
+  -- "Übernehmen": Reaper bekommt den Wert aus MA, dann nur die Notiz neu
+  part(2).CueInDelay = 1
+  r = P.apply(doc)
+  eq(action(r, "{B}", "delay"), "drift", "Delay in MA geändert")
+  markers[2].delay = 1
+  r = P.apply(doc)
+  eq(sets(), 5, "Reaper übernimmt den Wert aus MA: kein Befehl")
+  eq(cue(2).props.Note, "RS:{B} F2.5 D1", "Notiz mit dem übernommenen Delay")
+  eq(r.stats.main.drifted, 0, "keine Abweichung mehr")
+
+  -- Notiz älterer Versionen ohne Zeiten: Reaper gewinnt wie bisher
+  cue(3).props.Note, part(3).CueInFade = "RS:{C}", 9
   P.apply(doc)
-  eq(sets(), 4, "Out getrennt eingestellt: ein Befehl")
-  eq(part(2).CueOutFade, "CueTiming", "danach folgt Out wieder In")
-  part(2).CueOutDelay = 0.5 -- Out getrennt, aber gleich dem Sollwert
+  eq(part(3).CueInFade, 2, "ohne gemerkten Wert schreibt Reaper")
+  eq(cue(3).props.Note, "RS:{C} F2", "danach mit Notiz")
+
+  -- Out getrennt, aber gleich dem Wert: zählt als gleich
+  part(2).CueOutDelay = 1
   P.apply(doc)
-  eq(sets(), 4, "Out mit gleicher Zahl: kein Befehl")
-  markers[2].fade = 4
+  eq(sets(), 6, "Out mit gleicher Zahl: kein Befehl")
+
+  -- MA setzt nicht: Hinweis, die Notiz behält den alten Wert
+  markers[3].fade = 4
   MA.locked_times = true
   local r2 = P.apply(doc)
-  check(r2.warnings[1] and r2.warnings[1]:find("Fade/Delay ließ sich nicht setzen (MA meldet Fade 3/wie In", 1, true),
+  check(r2.warnings[1] and r2.warnings[1]:find("Fade/Delay ließ sich nicht setzen (MA meldet Fade 2/wie In", 1, true),
     "MA setzt nicht: Hinweis mit den Werten aus MA: " .. tostring(r2.warnings[1]))
+  eq(cue(3).props.Note, "RS:{C} F2", "Notiz unverändert")
   MA.locked_times = false
+  P.apply(doc)
+  eq(part(3).CueInFade, 4, "nächster Sync schreibt")
 end
 
 ---------------------------------------------------------------- MA lehnt das Cue-Ziel zuerst ab (Besitz)

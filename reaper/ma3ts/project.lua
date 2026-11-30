@@ -98,24 +98,45 @@ local function tempo_at(t)
   return reaper.TimeMap2_GetDividedBpmAtTime(0, t), per_bar
 end
 
-local function collect_markers(S)
-  local out = {}
+-- Alle Marker (ohne Regionen): fn(Index, Marker-ID, Name, Position, Nummer, Farbe)
+local function each_marker(fn)
   local i = 0
   while true do
-    local rv, isrgn, pos, _, name, num = reaper.EnumProjectMarkers3(0, i)
+    local rv, isrgn, pos, _, name, num, color = reaper.EnumProjectMarkers3(0, i)
     if rv == 0 then break end
     if not isrgn then
       local _, guid = reaper.GetSetProjectInfo_String(0, "MARKER_GUID:" .. i, "", false)
-      if not (S.skip_hash_markers and name:sub(1, 1) == "#") then
-        out[#out + 1] = { id = guid ~= "" and guid or ("idx" .. num), name = name, t = pos, num = num }
-      end
+      fn(i, guid ~= "" and guid or ("idx" .. num), name, pos, num, color)
     end
     i = i + 1
   end
+end
+
+local function collect_markers(S)
+  local out = {}
+  each_marker(function(_, id, name, pos, num)
+    if not (S.skip_hash_markers and name:sub(1, 1) == "#") then out[#out + 1] = { id = id, name = name, t = pos, num = num } end
+  end)
   return out
 end
 
--- Liest das aktive Projekt mit den Song-Einstellungen S. R.doc ist das Sync-Dokument, R.sig seine Signatur.
+-- Benennt Marker in einem Undo-Schritt um: rename[Marker-ID] = function(Name) → neuer Name. Position, Farbe und
+-- GUID bleiben (gemessen in REAPER 7.79). Gibt die Zahl der geänderten Marker zurück.
+function M.rename_markers(rename, undo_label)
+  local todo = {}
+  each_marker(function(i, id, name, pos, num, color)
+    local new = rename[id] and rename[id](name)
+    if new and new ~= name then todo[#todo + 1] = { i, pos, num, new, color } end
+  end)
+  if #todo == 0 then return 0 end
+  reaper.Undo_BeginBlock()
+  for _, t in ipairs(todo) do reaper.SetProjectMarkerByIndex2(0, t[1], false, t[2], 0, t[3], t[4], t[5], 0) end
+  reaper.Undo_EndBlock(undo_label, -1)
+  return #todo
+end
+
+-- Liest das aktive Projekt mit den Song-Einstellungen S. R.doc ist das Sync-Dokument, R.sig seine Signatur,
+-- R.exec die Executor-Zuweisung (im Dokument nur bei exec_auto).
 function M.analyze(S)
   local offset, fps, src = tc_offset(S)
   local raw_offset = offset
@@ -137,15 +158,17 @@ function M.analyze(S)
   local bumps = core.build_bumps(notes, mapping, { time0 = time0 })
   local main = S.main.enabled and S.main.seq
   local slot_offset = (S.tc_offset_mode == "start" and offset) or (S.tc_offset_mode == "custom" and core.parse_tc(S.tc_offset_custom, fps)) or nil
+  -- Executors: bei jedem Sync (exec_auto) oder nur mit "Sync + Executors" (songs:sync{exec=true})
+  local exec = S.exec_page and { page = S.exec_page, wing = S.exec_wing or 1 } or nil
   local doc = core.make_doc({
     project_id = S.project_id, project_name = S.project_name, tag = S.tag,
     tc_no = S.tc_no, offset = offset, duration = math.max(reaper.GetProjectLength(0) - time0, 1),
     tc_slot = (S.tc_slot and S.tc_slot ~= "keep") and S.tc_slot or nil, slot_offset = slot_offset,
     main_seq = main or nil, main_trigger = S.main.trigger,
-    exec_page = S.exec_page, exec_wing = S.exec_wing,
+    exec = S.exec_auto and exec or nil,
   }, main and markers or nil, bumps)
   return { pitches = pitches, markers = markers, time0 = time0, offset = offset, raw_offset = raw_offset, fps = fps,
-    tc_src = src, doc = doc, sig = json.encode(doc) }
+    tc_src = src, doc = doc, sig = json.encode(doc), exec = exec }
 end
 
 return M

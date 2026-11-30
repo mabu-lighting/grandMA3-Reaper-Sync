@@ -9,13 +9,14 @@
 --
 -- Ein Sync aus Reaper schreibt in einen Timecode:
 --   * Main-Sequenz: ein Cue pro Reaper-Marker (über die Marker-ID dauerhaft verknüpft, Inhalt bleibt erhalten),
---     im Timecode ein Go+/Goto-Event mit fester Cue-Destination pro Marker.
+--     im Timecode ein Go+/Goto-Event mit fester Cue-Destination pro Marker. Fade und Delay aus Reaper; eine in MA
+--     geänderte Zeit bleibt stehen, Reaper zeigt die Abweichung (Abfrage "times").
 --   * Bumps: pro Sequenz ein Track mit den Trigger-Events (Temp/Flash/Swop mit Release).
 -- Vorhandene Tracks (egal in welcher TrackGroup) werden befüllt, alles andere im Timecode bleibt unverändert.
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.5.0"
+local VERSION = "4.6.0"
 
 -- Einstellungen des Servers; in der Show gespeichert (Show-Variablen ReaperSync_*, siehe SETTINGS)
 local CFG = {
@@ -53,7 +54,7 @@ local PROTOCOL = (function()
 
 local M = {}
 
-M.VERSION = 5
+M.VERSION = 6
 
 -- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen)
 M.MAX_DGRAM = 8000
@@ -90,6 +91,26 @@ function M.exec_layout(wing, n_bumps)
     bumps[i] = c <= M.ROW_COLUMNS and (100 + c) or false
   end
   return { main = 200 + col, main_top = 300 + col, bumps = bumps }
+end
+
+-- Cue-Zeiten (Fade, Delay) eines Main-Cues. MA meldet je Zeit In und Out: {i=, o=}, jeweils Sekunden, "CueTiming"
+-- (Out folgt In) oder der Name eines Timing-Masters. Das Plugin merkt sich in der Cue-Notiz den zuletzt geschriebenen
+-- Wert (base). Daraus erkennen beide Seiten gleich, wer eine Zeit geändert hat.
+M.TIME_EPS = 0.005
+M.OUT_FOLLOWS_IN = "CueTiming"
+
+-- Steht in MA genau x Sekunden? (In = x, Out folgt In oder ist ebenfalls x)
+function M.time_is(v, x)
+  if type(v) ~= "table" or type(x) ~= "number" or type(v.i) ~= "number" or math.abs(v.i - x) > M.TIME_EPS then return false end
+  return v.o == M.OUT_FOLLOWS_IN or (type(v.o) == "number" and math.abs(v.o - x) <= M.TIME_EPS)
+end
+
+-- want = Zeit aus Reaper (nil: Reaper verwaltet sie nicht), ma = Wert in MA, base = zuletzt geschrieben (nil: unbekannt),
+-- force = trotz Änderung in MA schreiben. "same" | "write" | "drift" (in MA geändert: nicht überschreiben)
+function M.time_action(want, ma, base, force)
+  if want == nil or M.time_is(ma, want) then return "same" end
+  if force or base == nil or M.time_is(ma, base) then return "write" end
+  return "drift"
 end
 
 -- Transport-Befehle aus den MA-Macros an Reaper
@@ -352,6 +373,10 @@ function M.check_doc(doc)
   if not list_ok(doc.drop_follow, 5000) then return "Zu viele Follow-Cues zum Löschen" end
   for _, id in ipairs(doc.drop_follow or {}) do
     if type(id) ~= "string" or id == "" then return "Follow-Cue zum Löschen ohne Marker-ID" end
+  end
+  if not list_ok(doc.force_times, 5000) then return "Zu viele Cues zum Überschreiben" end
+  for _, id in ipairs(doc.force_times or {}) do
+    if type(id) ~= "string" or id == "" then return "Cue zum Überschreiben ohne Marker-ID" end
   end
   local ex = doc.exec
   if ex ~= nil then
@@ -691,12 +716,25 @@ local function milli(x) return math.floor(x * 1000 + 0.5) end
 
 local FOLLOW_SUFFIX = "+F"
 
--- Marker-ID aus der Cue-Notiz "RS:<Marker-ID>" (Follow-Cue: "RS:<Marker-ID>+F"); nil ohne Notiz
-local function cue_marker_id(c)
+local function fmt_sec(x) return (string.format("%.3f", x):gsub("0+$", ""):gsub("%.$", "")) end
+
+-- Cue-Notiz "RS:<Marker-ID>[ F<Fade>][ D<Delay>]" (Follow-Cue: "RS:<Marker-ID>+F"). Sie verknüpft den Cue mit dem
+-- Marker und hält die zuletzt geschriebenen Zeiten in Sekunden (PROTOCOL.time_action). {id=, f=, d=} oder nil.
+local function cue_link(c)
   local note = get_prop(c, "Note")
   if type(note) ~= "string" or note:sub(1, #CUE_PREFIX) ~= CUE_PREFIX then return nil end
-  local id = note:sub(#CUE_PREFIX + 1)
-  return id ~= "" and id or nil
+  local id = note:match("^%S+", #CUE_PREFIX + 1)
+  if not id then return nil end
+  return { id = id, f = tonumber(note:match(" F([%d%.]+)")), d = tonumber(note:match(" D([%d%.]+)")) }
+end
+
+local function link_note(id, base)
+  return CUE_PREFIX .. id .. (base.f and (" F" .. fmt_sec(base.f)) or "") .. (base.d and (" D" .. fmt_sec(base.d)) or "")
+end
+
+local function cue_marker_id(c)
+  local link = cue_link(c)
+  return link and link.id
 end
 
 -- freie Cue-Nummer zwischen lo und hi (hi = nil: offen nach oben)
@@ -723,12 +761,13 @@ end
 
 -- Cue-Zeiten in Sekunden (nil = unverändert), im Cue-Teil 0. "CueFade x" setzt CueInFade = x und CueOutFade =
 -- "CueTiming" (Out folgt In); "CueDelay" ebenso (MA-Systemtest time_key_auto, an der Konsole bestätigt).
--- Befehl nur bei Abweichung: In nicht x, oder Out getrennt auf einen anderen Wert gestellt.
-local TIME_EPS = 0.005
-local TIME_KEYS = { fade = { "CueInFade", "CueOutFade" }, delay = { "CueInDelay", "CueOutDelay" } }
-local OUT_FOLLOWS_IN = "CueTiming"
-
-local function fmt_sec(x) return (string.format("%.3f", x):gsub("0+$", ""):gsub("%.$", "")) end
+-- Gemessen in onPC 2.5.1.1: "Set … Property" übernimmt nur das erste Paar ("CueFade" 1 "CueDelay" 2 setzt nur das
+-- Fade), und von zwei Befehlen mit ";" in einem Cmd nur einen. Darum ein Cmd je Zeit.
+-- Je Zeit: In-Schlüssel, Out-Schlüssel, Kürzel in der Cue-Notiz, Befehl
+local TIMES = {
+  { what = "fade", i = "CueInFade", o = "CueOutFade", short = "f", cmd = "CueFade" },
+  { what = "delay", i = "CueInDelay", o = "CueOutDelay", short = "d", cmd = "CueDelay" },
+}
 
 -- Wert aus dem Cue-Teil 0: Sekunden, "CueTiming", Name eines Timing-Masters oder nil
 local function cue_time(c, k)
@@ -739,41 +778,76 @@ local function cue_time(c, k)
   return tonumber(v) or v
 end
 
-local function cue_time_differs(c, what, want)
-  if want == nil then return false end
-  local in_k, out_k = TIME_KEYS[what][1], TIME_KEYS[what][2]
-  local v_in, v_out = cue_time(c, in_k), cue_time(c, out_k)
-  if type(v_in) ~= "number" or math.abs(v_in - want) > TIME_EPS then return true end
-  if v_out == OUT_FOLLOWS_IN then return false end
-  return type(v_out) ~= "number" or math.abs(v_out - want) > TIME_EPS
-end
+local function cue_fact(c, tk) return { i = cue_time(c, tk.i), o = cue_time(c, tk.o) } end
 
 local function cue_times_text(c)
   local function v(k)
     local x = cue_time(c, k)
     if type(x) == "number" then return fmt_sec(x) end
-    if x == OUT_FOLLOWS_IN then return "wie In" end
+    if x == PROTOCOL.OUT_FOLLOWS_IN then return "wie In" end
     return x and tostring(x) or "?"
   end
   return string.format("Fade %s/%s, Delay %s/%s", v("CueInFade"), v("CueOutFade"), v("CueInDelay"), v("CueOutDelay"))
 end
 
--- jobs: { {c=Cue, fade=, delay=} }. Gibt die Zahl der Cues mit Befehl zurück.
-local function set_cue_times(seq, jobs, rep)
-  local sent = 0
+-- jobs: { {c=Cue, id=Marker-ID, fade=, delay=} }. Schreibt, was PROTOCOL.time_action verlangt: Eine in MA geänderte
+-- Zeit bleibt stehen, außer force[Marker-ID]. Die geschriebenen Zeiten kommen in die Cue-Notiz.
+-- Gibt die Zahl der Cues mit Befehl und die Zahl der Cues mit Änderung in MA zurück.
+local function set_cue_times(seq, jobs, force, rep)
+  local sent, drifted = 0, 0
   for _, j in ipairs(jobs) do
-    local set = {}
-    if cue_time_differs(j.c, "fade", j.fade) then set[#set + 1] = '"CueFade" ' .. fmt_sec(j.fade) end
-    if cue_time_differs(j.c, "delay", j.delay) then set[#set + 1] = '"CueDelay" ' .. fmt_sec(j.delay) end
-    if #set > 0 then
-      Cmd(string.format("Set Sequence %d Cue %s Property %s", seq.no, fmt_cue(cue_no(j.c)), table.concat(set, " ")))
+    local link = cue_link(j.c)
+    local base = { f = link.f, d = link.d }
+    local written, drift = {}, false
+    for _, tk in ipairs(TIMES) do
+      local want = j[tk.what]
+      local act = PROTOCOL.time_action(want, cue_fact(j.c, tk), base[tk.short], force[j.id])
+      if act == "write" then
+        Cmd(string.format('Set Sequence %d Cue %s Property "%s" %s', seq.no, fmt_cue(cue_no(j.c)), tk.cmd, fmt_sec(want)))
+        written[#written + 1] = tk
+      elseif act == "drift" then
+        drift = true
+      elseif want ~= nil then
+        base[tk.short] = want
+      end
+    end
+    if #written > 0 then
       sent = sent + 1
-      if cue_time_differs(j.c, "fade", j.fade) or cue_time_differs(j.c, "delay", j.delay) then
+      local failed = false
+      for _, tk in ipairs(written) do
+        if PROTOCOL.time_is(cue_fact(j.c, tk), j[tk.what]) then base[tk.short] = j[tk.what] else failed = true end
+      end
+      if failed then
         rep.warn(string.format("Cue %s: Fade/Delay ließ sich nicht setzen (MA meldet %s)", fmt_cue(cue_no(j.c)), cue_times_text(j.c)))
       end
     end
+    if drift then drifted = drifted + 1 end
+    local note = link_note(link.id, base)
+    if note ~= get_prop(j.c, "Note") then pcall(function() j.c:Set("Note", note) end) end
   end
-  return sent
+  return sent, drifted
+end
+
+-- Cues der Main-Sequenz je Marker-ID: {n="4", fn="4.1" (Follow-Cue), f={i=, o=}, d={i=, o=}, b={f=, d=}}
+-- (b = zuletzt geschriebene Zeiten). Grundlage für Cue-Spalte und Abgleich in Reaper.
+local function cue_facts(seq)
+  local out = {}
+  for _, c in ipairs(children_of(seq, "Cue")) do
+    local n, link = cue_no(c), cue_link(c)
+    if n and link then
+      local follow = link.id:sub(-#FOLLOW_SUFFIX) == FOLLOW_SUFFIX
+      local id = follow and link.id:sub(1, -#FOLLOW_SUFFIX - 1) or link.id
+      local e = out[id] or {}
+      out[id] = e
+      if follow then
+        e.fn = fmt_cue(n)
+      else
+        e.n, e.f, e.d = fmt_cue(n), cue_fact(c, TIMES[1]), cue_fact(c, TIMES[2])
+        e.b = (link.f or link.d) and { f = link.f, d = link.d } or nil
+      end
+    end
+  end
+  return out
 end
 
 local function set_follow_trigger(c)
@@ -783,11 +857,12 @@ local function set_follow_trigger(c)
 end
 
 -- Ein Cue pro Marker (Follow-Cue für "Name++"), mit Fade und Delay des Markers (nil = unverändert).
--- Gibt cues[i], followed[id], unfollowed[id], Zählung zurück.
+-- Gibt cues[i], unfollowed[id], Zählung zurück.
 -- Cues, deren Marker es nicht mehr gibt, bleiben stehen: sie könnten programmiert sein.
 -- Hat ein Marker kein "++" mehr, bleibt sein Follow-Cue ebenso stehen und steht in unfollowed[Marker-ID]
 -- (Cue-Nummer); Reaper fragt dann nach. Steht die Marker-ID in drop, wird der Follow-Cue gelöscht.
-local function sync_main_cues(seq, markers, drop, rep)
+-- force[Marker-ID]: Fade und Delay auch dann schreiben, wenn sie in MA geändert wurden (set_cue_times).
+local function sync_main_cues(seq, markers, drop, force, rep)
   local by_id, taken, max_no = {}, {}, 0
   for _, c in ipairs(children_of(seq, "Cue")) do
     local n = cue_no(c)
@@ -829,8 +904,8 @@ local function sync_main_cues(seq, markers, drop, rep)
     return best
   end
 
-  local cues, followed, unfollowed, timing = {}, {}, {}, {}
-  local count = { created = 0, renamed = 0, orphaned = 0, timed = 0, deleted = {} }
+  local cues, unfollowed, timing = {}, {}, {}
+  local count = { created = 0, renamed = 0, orphaned = 0, timed = 0, drifted = 0, deleted = {} }
   -- zuerst löschen: die Nummer ist danach frei für neue Cues
   for _, m in ipairs(markers) do
     local fid = m.id .. FOLLOW_SUFFIX
@@ -867,7 +942,7 @@ local function sync_main_cues(seq, markers, drop, rep)
     end
     prev = math.max(prev, cue_no(c))
     cues[k] = c
-    if m.fade or m.delay then timing[#timing + 1] = { c = c, fade = m.fade, delay = m.delay } end
+    if m.fade or m.delay then timing[#timing + 1] = { c = c, id = m.id, fade = m.fade, delay = m.delay } end
 
     if m.follow then
       local fid, fname = m.id .. FOLLOW_SUFFIX, "++" .. name
@@ -888,14 +963,13 @@ local function sync_main_cues(seq, markers, drop, rep)
           rep.warn(string.format("Cue %s: Trigger Follow ließ sich nicht setzen", fmt_cue(cue_no(fc))))
         end
         prev = math.max(prev, cue_no(fc))
-        followed[m.id] = fc
       end
     elseif by_id[m.id .. FOLLOW_SUFFIX] then
       unfollowed[m.id] = fmt_cue(cue_no(by_id[m.id .. FOLLOW_SUFFIX]))
     end
   end
 
-  count.timed = set_cue_times(seq, timing, rep)
+  count.timed, count.drifted = set_cue_times(seq, timing, force, rep)
 
   local live = {}
   for _, m in ipairs(markers) do
@@ -903,7 +977,7 @@ local function sync_main_cues(seq, markers, drop, rep)
     if m.follow then live[m.id .. FOLLOW_SUFFIX] = true end
   end
   for id in pairs(by_id) do if not live[id] then count.orphaned = count.orphaned + 1 end end
-  return cues, followed, unfollowed, count
+  return cues, unfollowed, count
 end
 
 ---------------------------------------------------------------------------
@@ -1204,20 +1278,18 @@ local function plan_main(mn, ctx, result)
   if not seq then return nil end
   local old = claim_object(seq, mn.name, created, nil, ctx, ctx.tag)
   local markers = mn.markers or {}
-  local drop = {}
+  local drop, force = {}, {}
   for _, id in ipairs(ctx.drop_follow or {}) do drop[id] = true end
-  local cues, followed, unfollowed, count = sync_main_cues(seq, markers, drop, ctx.rep)
+  for _, id in ipairs(ctx.force_times or {}) do force[id] = true end
+  local cues, unfollowed, count = sync_main_cues(seq, markers, drop, force, ctx.rep)
   if next(unfollowed) then result.unfollowed = unfollowed end
   if #count.deleted > 0 then result.follow_deleted = count.deleted end
   local trigger = mn.trigger or PROTOCOL.MAIN_TRIGGERS[1]
   local events = {}
   for i, m in ipairs(markers) do events[i] = { t = ctx.at(m.t), trigger = trigger, on = true, dest = cues[i] } end
-  for i, m in ipairs(markers) do
-    result.cues[m.id] = fmt_cue(cue_no(cues[i]))
-    if followed[m.id] then result.cues[m.id] = result.cues[m.id] .. " → " .. fmt_cue(cue_no(followed[m.id])) end
-  end
+  result.times = { seq = seq.no, cues = cue_facts(seq) }
   result.stats.main = { seq = seq.no, name = seq.name, markers = #markers, created = count.created, renamed = count.renamed,
-    orphaned = count.orphaned, deleted = #count.deleted, timed = count.timed }
+    orphaned = count.orphaned, deleted = #count.deleted, timed = count.timed, drifted = count.drifted }
   return { track = ensure_track(ctx, seq, old), events = events, label = seq.name }
 end
 
@@ -1416,7 +1488,7 @@ local function apply(doc)
 
   local rep = new_report()
   local ctx = { project = doc.project, tag = ma_name(doc.tag or ""), force_names = doc.force_names, rep = rep,
-    drop_follow = doc.drop_follow, touched = {}, filled = 0, added = 0 }
+    drop_follow = doc.drop_follow, force_times = doc.force_times, touched = {}, filled = 0, added = 0 }
   local tcd = doc.tc
   local tc, tc_created = prepare_timecode(tcd, ctx)
   if not tc then return { ok = false, msg = string.format("Timecode %d konnte nicht angelegt werden", tcd.no) } end
@@ -1426,7 +1498,7 @@ local function apply(doc)
   local ours
   ctx.by_target, ours = track_index(tc, doc.project)
 
-  local result = { ok = true, warnings = rep.warnings, cues = {}, stats = {} }
+  local result = { ok = true, warnings = rep.warnings, stats = {} }
   local jobs = {}
   local main_no = doc.main and doc.main.seq
   if doc.main then jobs[#jobs + 1] = plan_main(doc.main, ctx, result) end
@@ -1462,6 +1534,10 @@ local function apply(doc)
   result.msg = string.format("Timecode %d \"%s\": %d Events, %d Tracks befüllt, %d neu", tcd.no, tc.name, written, ctx.filled, ctx.added)
   if #rep.named > 0 then result.msg = result.msg .. "; benannt: " .. table.concat(rep.named, ", ") end
   if result.follow_deleted then result.msg = result.msg .. "; Follow-Cue gelöscht: " .. table.concat(result.follow_deleted, ", ") end
+  local drifted = result.stats.main and result.stats.main.drifted or 0
+  if drifted > 0 then
+    result.msg = result.msg .. string.format("; %d Cue%s in MA geändert, nicht überschrieben", drifted, drifted == 1 and "" or "s")
+  end
   if rep.tagged > 0 then
     result.msg = result.msg .. string.format('; Tag "%s" an %d Sequenz%s', ctx.tag, rep.tagged, rep.tagged == 1 and "" or "en")
   end
@@ -1527,6 +1603,13 @@ local function list_page(what, from)
   return { t = "list", what = what, from = from, items = items, next = (i <= #all) and (i - 1) or nil }
 end
 
+-- Cue-Zeiten einer Main-Sequenz für die Anzeige in Reaper (nur lesen, cue_facts)
+local function times_reply(msg)
+  local no = math.tointeger(tonumber(msg.seq))
+  local seq = no and no >= 1 and no <= PROTOCOL.MAX_POOL and DataPool().Sequences[no] or nil
+  return { t = "times", id = msg.id, seq = no, cues = seq and cue_facts(seq) or {} }
+end
+
 local function on_sync(msg, ip, port, peer)
   local id = tostring(msg.id)
   if server.done[id] then send(ip, port, server.done[id], peer); return end
@@ -1570,6 +1653,8 @@ local function handle(data, ip, port)
     send(ip, port, list_page(msg.what, math.max(0, math.floor(tonumber(msg.from) or 0))), peer)
   elseif msg.t == "sync" then
     on_sync(msg, ip, port, peer)
+  elseif msg.t == "times" then
+    send(ip, port, times_reply(msg), peer)
   end
 end
 

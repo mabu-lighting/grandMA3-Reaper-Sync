@@ -15,7 +15,7 @@
 
 local M = {}
 
-M.VERSION = 5
+M.VERSION = 6
 
 -- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen)
 M.MAX_DGRAM = 8000
@@ -52,6 +52,26 @@ function M.exec_layout(wing, n_bumps)
     bumps[i] = c <= M.ROW_COLUMNS and (100 + c) or false
   end
   return { main = 200 + col, main_top = 300 + col, bumps = bumps }
+end
+
+-- Cue-Zeiten (Fade, Delay) eines Main-Cues. MA meldet je Zeit In und Out: {i=, o=}, jeweils Sekunden, "CueTiming"
+-- (Out folgt In) oder der Name eines Timing-Masters. Das Plugin merkt sich in der Cue-Notiz den zuletzt geschriebenen
+-- Wert (base). Daraus erkennen beide Seiten gleich, wer eine Zeit geändert hat.
+M.TIME_EPS = 0.005
+M.OUT_FOLLOWS_IN = "CueTiming"
+
+-- Steht in MA genau x Sekunden? (In = x, Out folgt In oder ist ebenfalls x)
+function M.time_is(v, x)
+  if type(v) ~= "table" or type(x) ~= "number" or type(v.i) ~= "number" or math.abs(v.i - x) > M.TIME_EPS then return false end
+  return v.o == M.OUT_FOLLOWS_IN or (type(v.o) == "number" and math.abs(v.o - x) <= M.TIME_EPS)
+end
+
+-- want = Zeit aus Reaper (nil: Reaper verwaltet sie nicht), ma = Wert in MA, base = zuletzt geschrieben (nil: unbekannt),
+-- force = trotz Änderung in MA schreiben. "same" | "write" | "drift" (in MA geändert: nicht überschreiben)
+function M.time_action(want, ma, base, force)
+  if want == nil or M.time_is(ma, want) then return "same" end
+  if force or base == nil or M.time_is(ma, base) then return "write" end
+  return "drift"
 end
 
 -- Transport-Befehle aus den MA-Macros an Reaper
@@ -314,6 +334,10 @@ function M.check_doc(doc)
   if not list_ok(doc.drop_follow, 5000) then return "Zu viele Follow-Cues zum Löschen" end
   for _, id in ipairs(doc.drop_follow or {}) do
     if type(id) ~= "string" or id == "" then return "Follow-Cue zum Löschen ohne Marker-ID" end
+  end
+  if not list_ok(doc.force_times, 5000) then return "Zu viele Cues zum Überschreiben" end
+  for _, id in ipairs(doc.force_times or {}) do
+    if type(id) ~= "string" or id == "" then return "Cue zum Überschreiben ohne Marker-ID" end
   end
   local ex = doc.exec
   if ex ~= nil then

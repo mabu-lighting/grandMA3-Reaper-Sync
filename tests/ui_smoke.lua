@@ -28,6 +28,8 @@ L("LuaSocket: %s", tostring(api.net ~= nil))
 package.loaded["ma3ts.artnet"].PORT = 16454
 
 local STEPS = {
+  -- kein Plugin-Port: Abfragen aus dem Test erreichen kein MA (nach dem ersten Frame, der die Einstellungen lädt)
+  [2] = function(song) song.G.port = 19300 end,
   [20] = function(song)
     local S = song.S
     S.main.seq, S.tc_no, S.tc_slot, S.tc_offset_mode, S.tc_mode = 11, 1, "selected", "custom", "manual"
@@ -84,19 +86,58 @@ STEPS[117] = function()
     tostring(reaper.Undo_CanUndo2(0)))
   expect(names == FLAGS_ON, "Fahnen: erwartet %s", FLAGS_ON)
   expect(markers == 5, "Marker des Projekts: %d statt 5", markers)
-  -- Executors: Page und Wing aus den Song-Einstellungen, Taste je Bump = Trigger
-  local doc = api.song.R.doc
+  -- Executors: Page und Wing aus den Song-Einstellungen, im Dokument nur bei "Bei jedem Sync"; Taste je Bump = Trigger
+  local R = api.song.R
   local keys = {}
-  for _, b in ipairs(doc.bumps) do keys[#keys + 1] = b.seq .. "=" .. tostring(b.key) end
-  L("Executors: Page %s, Wing %s, Bumps %s", tostring(doc.exec and doc.exec.page), tostring(doc.exec and doc.exec.wing), table.concat(keys, " "))
-  expect(doc.exec and doc.exec.page == 3 and doc.exec.wing == 2, "Executors nicht im Dokument")
+  for _, b in ipairs(R.doc.bumps) do keys[#keys + 1] = b.seq .. "=" .. tostring(b.key) end
+  L("Executors: Page %s, Wing %s, im Dokument %s, Bumps %s", tostring(R.exec and R.exec.page), tostring(R.exec and R.exec.wing),
+    tostring(R.doc.exec ~= nil), table.concat(keys, " "))
+  expect(R.exec and R.exec.page == 3 and R.exec.wing == 2, "Executors nicht vorbereitet")
+  expect(R.doc.exec == nil, "Executors ohne Button im Dokument")
   expect(table.concat(keys, " ") == "12=Goto 13=Flash", "Tasten der Bumps: %s", table.concat(keys, " "))
 end
+STEPS[119] = function(song) song.S.exec_auto = true; song:changed(reaper.time_precise()) end
 STEPS[118] = function(song) song.S.main.flags = false; song:changed(reaper.time_precise()) end
 STEPS[121] = function()
   local lane, names, _, hidden = flag_state()
   L("Fahnen aus: Lane %s, versteckt %s, Regionen \"%s\"", tostring(lane), tostring(hidden), names)
   expect(names == "" and hidden == 1, "ausgeschaltete Fahnen nicht leer und versteckt")
+end
+
+-- Fade/Delay: Abweichung in MA anzeigen, Tabelle und Übernehmen benennen die Marker um
+local function marker_names()
+  local t = {}
+  for i = 0, reaper.CountProjectMarkers(0) - 1 do
+    local _, isrgn, _, _, name = reaper.EnumProjectMarkers3(0, i)
+    if not isrgn then t[#t + 1] = name end
+  end
+  return table.concat(t, " | ")
+end
+STEPS[122] = function(song)
+  expect(song.R.doc.exec and song.R.doc.exec.page == 3, "bei jedem Sync: Executors im Dokument")
+  local CT, ms = "CueTiming", song.R.markers
+  api.net.connected, api.net.last_rx = true, reaper.time_precise() + 1000
+  song.times = { seq = song.S.main.seq, cues = {
+    [ms[1].id] = { n = "1", f = { i = 5, o = CT }, d = { i = 0, o = CT }, b = { f = 2, d = 0 } },
+    [ms[3].id] = { n = "3", fn = "3.1", f = { i = 2, o = CT }, d = { i = 0, o = CT }, b = { f = 2, d = 0 } } } }
+end
+STEPS[124] = function(song)
+  local d = song:drifts()
+  L("Abweichungen: %d (%s)", #d, d[1] and d[1].name or "-")
+  expect(#d == 1 and d[1].name == "Start", "Abweichung bei Start erwartet")
+end
+STEPS[126] = function(song)
+  song:set_time(song.R.markers[2].id, "f", { n = 2, unit = "b" })
+  song:adopt({ song.R.markers[1].id })
+  song:changed(reaper.time_precise())
+end
+STEPS[128] = function(song)
+  local names = marker_names()
+  L("Marker nach Tabelle und Übernehmen: %s; Undo %s", names, tostring(reaper.Undo_CanUndo2(0)))
+  expect(names == "Start /f5 | Intro /f2b | Hit++ | Drop /f2b /d1t ++ | Ende /f=2,6", "Markernamen: %s", names)
+  expect(song.R.markers[1].fade == 5 and song.R.markers[1].own_f, "übernommener Wert gilt in Reaper")
+  expect(#song:drifts() == 0, "nach dem Übernehmen keine Abweichung mehr")
+  api.net.connected = false
 end
 
 local function tick()

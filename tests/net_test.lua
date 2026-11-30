@@ -54,7 +54,7 @@ do
   run(cl, 1)
   check(res and res.ok, "Ergebnis eines großen Syncs kommt an: " .. tostring(res and res.msg))
   local n = 0
-  for _ in pairs(res and res.cues or {}) do n = n + 1 end
+  for _ in pairs(res and res.times and res.times.cues or {}) do n = n + 1 end
   eq(n, 300, "alle 300 Cues zurückgemeldet")
   check(res and res.lists_changed, "MA meldet geänderte Listen")
   check(cl:ready(), "Sync abgeschlossen")
@@ -84,6 +84,46 @@ do
   run(cl, 1)
   eq(cl:entry("tc", 500), nil, "verspätete Seite verworfen")
   check(cl:list_complete("tc") and cl:entry("tc", 3) == "Key", "Liste trotzdem vollständig geladen")
+end
+
+---------------------------------------------------------------- Cue-Zeiten abfragen: Änderung in MA erkennen
+do
+  local cl = client("")
+  run(cl)
+  local markers = { { id = "{T1}", name = "Eins", t = 1, fade = 2 }, { id = "{T2}", name = "Zwei", t = 3 } }
+  local res, times
+  cl.on_result = function(r) res = r end
+  cl.on_times = function(t) times = t end
+  cl:watch_times(40)
+  cl:start_sync(sync_doc("{BIG}", 3, markers))
+  run(cl, 1)
+  check(res and res.ok and res.times.seq == 40 and res.times.cues["{T1}"].b.f == 2, "Sync bringt die Cue-Zeiten mit")
+  local asks = sent_count('"t":"times"')
+  clock = clock + 0.5; cl:poll()
+  eq(sent_count('"t":"times"'), asks, "direkt nach dem Sync keine Abfrage")
+  for _, c in ipairs(MA.seqs[40].kids) do
+    if tostring(c.props.Note):find("{T1}", 1, true) then c.kids[1].props.CueInFade = 5 end -- in MA geändert
+  end
+  clock = clock + netlib.TIMES_EVERY; cl:poll(); cl:poll()
+  eq(sent_count('"t":"times"'), asks + 1, "nach TIMES_EVERY eine Abfrage")
+  check(times and times.seq == 40 and times.cues["{T1}"].f.i == 5 and times.cues["{T2}"].n ~= nil, "Abfrage meldet Cues und Werte aus MA")
+  eq(protocol.time_action(2, times.cues["{T1}"].f, times.cues["{T1}"].b.f), "drift", "Reaper erkennt die Änderung in MA")
+
+  -- eine Antwort, die erst nach dem Start eines Syncs ankommt, ist veraltet
+  times = nil
+  clock = clock + netlib.TIMES_EVERY; cl:poll()
+  cl:start_sync(sync_doc("{BIG}", 3, markers))
+  run(cl, 1)
+  eq(times, nil, "Antwort von vor dem Sync verworfen")
+  check(res.ok and res.times.cues["{T1}"].f.i == 5, "der Sync überschreibt die Änderung in MA nicht")
+
+  cl:watch_times(nil)
+  asks = sent_count('"t":"times"')
+  clock = clock + 3 * netlib.TIMES_EVERY; cl:poll(); cl:poll()
+  eq(sent_count('"t":"times"'), asks, "ohne Main-Sequenz keine Abfrage")
+  cl:watch_times(777)
+  clock = clock + netlib.TIMES_EVERY; cl:poll(); cl:poll()
+  check(times and times.seq == 777 and next(times.cues) == nil, "Sequenz fehlt in MA: keine Cues")
 end
 
 ---------------------------------------------------------------- Protokollversion passt nicht
