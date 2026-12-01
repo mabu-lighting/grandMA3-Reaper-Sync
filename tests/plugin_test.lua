@@ -95,7 +95,7 @@ section("Neuer Timecode", function()
   local markers = { { id = "{A}", name = "TC Start", t = 0 }, { id = "{B}", name = "small swall", t = 3.085 }, { id = "{C}", name = "Beat", t = 9 } }
   local doc = sync_doc({ tc = { no = 60, name = "Test", offset = 10800, duration = 100 },
     main = { seq = 40, name = "Main", trigger = "Go+", markers = markers },
-    bumps = { { seq = 25, ev = { { 1, "Top", 1 } } }, { seq = 41, ev = { { 2, "Temp", 1 }, { 3, "Temp", 0 } } }, { seq = 40, ev = { { 5, "Top", 1 } } } } })
+    bumps = { { seq = 25, ev = { { 1, "Top", 1, "r" } } }, { seq = 41, ev = { { 2, "Temp", 1, "r" }, { 3, "Temp", 0, "r" } } }, { seq = 40, ev = { { 5, "Top", 1, "r" } } } } })
   local r = P.apply(doc)
   eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
   eq(cues_of(MA.seqs[40]), "1:TC Start 2:small swall 3:Beat", "ein Main-Cue je Marker")
@@ -213,7 +213,7 @@ section("Vorhandener Timecode", function()
   end
   local mt, kt, st = user_track(master, 56), user_track(kick, 36), user_track(snare, 0)
   local doc = sync_doc({ tc = { no = 2, name = "AMG Reveal", offset = 10800, duration = 262 },
-    bumps = { { seq = 25, ev = { { 67.937, "Temp", 1 }, { 68.2, "Temp", 0 } } }, { seq = 26, ev = { { 68.604, "Top", 1 } } } } })
+    bumps = { { seq = 25, ev = { { 67.937, "Temp", 1, "r" }, { 68.2, "Temp", 0, "r" } } }, { seq = 26, ev = { { 68.604, "Top", 1, "r" } } } } })
   local r
   eq(writes(function() r = P.apply(doc) end, inside(mt)), 0, "Master-Track (MArkers) unberührt")
   eq(r.ok, true, "Sync in vorhandenen Timecode ok: " .. tostring(r.msg))
@@ -255,7 +255,7 @@ section("TC-Slot", function()
   Cmd("Store Timecode 2 /NoConfirm")
   local tc = MA.tcs[2]; tc.props.OffsetTCSlot = "3h00m00:00"; tc.props.TCSlot = "-1"
   local g = obj("TrackGroup", "G", tc); tc.kids = { g }
-  local ev = { { 10, "Top", 1 } }
+  local ev = { { 10, "Top", 1, "r" } }
   local function doc(t) return sync_doc({ tc = t, bumps = { { seq = 25, ev = ev } } }) end
   -- Slot 1 + Offset = Startzeit (4h): Offset wird gesetzt, Events nicht verschoben
   local r = P.apply(doc({ no = 2, name = "x", offset = 14400, duration = 100, slot = "1", slot_offset = 14400 }))
@@ -291,7 +291,7 @@ local m1 = { { id = "{A}", name = "Start", t = 0 }, { id = "{B}", name = "Hit", 
 
 section("Projekt-Besitz", function()
   local OPENING = { id = OPENING_ID, name = "Opening" }
-  local bump = { { seq = 12, name = "Clap - Opening", note = "Clap", ev = { { 1, "Top", 1 } } } }
+  local bump = { { seq = 12, name = "Clap - Opening", note = "Clap", ev = { { 1, "Top", 1, "r" } } } }
 
   -- Opening richtet sich ein: alles neu, gehört Opening, Namen nach Schema
   local r = P.apply(owned_doc(OPENING, 1, 11, m1, bump))
@@ -320,7 +320,7 @@ section("Projekt-Besitz", function()
   eq(c2.conflict, true, "fremde Main-Sequenz abgelehnt")
   eq(MA.tcs[2], nil, "Timecode 2 wurde nicht angelegt")
   -- fremde Bump-Sequenz: ebenfalls
-  local c3 = P.apply(owned_doc(LASER, 2, nil, nil, { { seq = 12, name = "X - Laser", note = "X", ev = { { 1, "Top", 1 } } } }))
+  local c3 = P.apply(owned_doc(LASER, 2, nil, nil, { { seq = 12, name = "X - Laser", note = "X", ev = { { 1, "Top", 1, "r" } } } }))
   eq(c3.conflict, true, "fremde Bump-Sequenz abgelehnt")
   eq(c3.conflicts[1].owner, "Opening", "Konflikt nennt den Besitzer der Bump-Sequenz")
 
@@ -331,14 +331,14 @@ section("Projekt-Besitz", function()
   eq(#events_of(main_track(1, 11)), 2, "Opening weiter unberührt")
 
   -- Aufräumen nur eigene Tracks: fremder Track im selben Timecode bleibt nach Übernahme stehen
-  local d4 = owned_doc(LASER, 1, nil, nil, { { seq = 22, name = "Y - Laser", note = "Y", ev = { { 2, "Top", 1 } } } })
+  local d4 = owned_doc(LASER, 1, nil, nil, { { seq = 22, name = "Y - Laser", note = "Y", ev = { { 2, "Top", 1, "r" } } } })
   d4.takeover = true
   eq(P.apply(d4).ok, true, "Übernahme ok")
   eq(owner("tc", 1).id, "{LASER}", "Timecode 1 übernommen")
   eq(#events_of(main_track(1, 11)), 2, "Tracks des alten Besitzers werden nicht geleert")
 
   -- Projekt umbenannt: alles Verwaltete zieht mit
-  local d5 = owned_doc(OPENING, 3, 31, m1, { { seq = 32, name = "Clap - Show", note = "Clap", ev = { { 1, "Top", 1 } } } })
+  local d5 = owned_doc(OPENING, 3, 31, m1, { { seq = 32, name = "Clap - Show", note = "Clap", ev = { { 1, "Top", 1, "r" } } } })
   OPENING.name = "Show"; d5.main.name = "Main - Show"; d5.tc.name = "Show"
   P.apply(d5)
   eq(MA.seqs[31].name, "Main - Show", "neu")
@@ -380,7 +380,7 @@ section("Notizen: MA speichert Leerraum anders", function()
   seq(32, "Sequence 32").props.Note = "Mein  Text\n"
   local d = sync_doc({ project = { id = "{N}", name = "Probe" }, tc = { no = 9, name = "Probe", offset = 0, duration = 10 },
     main = { seq = 31, name = "Main - Probe", trigger = "Go+", markers = { { id = "{A}", name = "Hit", t = 1, fade = 1.5 } } },
-    bumps = { { seq = 32, name = "Clap - Probe", ev = { { 1, "Top", 1 } } } } })
+    bumps = { { seq = 32, name = "Clap - Probe", ev = { { 1, "Top", 1, "r" } } } } })
   local r = P.apply(d)
   eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
   eq(#r.warnings, 0, "keine Hinweise: " .. table.concat(r.warnings, " / "))
@@ -416,9 +416,9 @@ section("Besitz: vorhandene Show-Objekte", function()
   -- Bump ohne Besitzer und von Hand benannt: wird zugeordnet, Name bleibt
   seq(50, "Kick 1"); seq(51, "Sequence 51"); seq(52, "Clap")
   P.apply(owned_doc(OPENING, 8, nil, nil, {
-    { seq = 50, name = "Kick - Finale", note = "Kick", ev = { { 1, "Top", 1 } } },
-    { seq = 51, name = "Snare - Finale", note = "Snare", ev = { { 1, "Top", 1 } } },
-    { seq = 52, name = "Clap - Finale", note = "Clap", ev = { { 1, "Top", 1 } } } }))
+    { seq = 50, name = "Kick - Finale", note = "Kick", ev = { { 1, "Top", 1, "r" } } },
+    { seq = 51, name = "Snare - Finale", note = "Snare", ev = { { 1, "Top", 1, "r" } } },
+    { seq = 52, name = "Clap - Finale", note = "Clap", ev = { { 1, "Top", 1, "r" } } } }))
   eq(MA.seqs[50].name, "Kick 1", "Handname bleibt")
   eq(MA.seqs[51].name, "Snare - Finale", "Standardname wird ersetzt")
   eq(MA.seqs[52].name, "Clap - Finale", "früherer reiner Notenname wird ersetzt")
@@ -431,7 +431,7 @@ section("Namen wie MA", function()
   local mk = { { id = "{A}", name = "Intro 1.5", t = 1 }, { id = "{B}", name = "Hit 2.0", t = 2, follow = true } }
   local d = sync_doc({ project = { id = "{N}", name = "Probe" }, tc = { no = 70, name = "Probe", offset = 0, duration = 10 },
     main = { seq = 71, name = "Main 1.5 - Probe", trigger = "Go+", markers = mk },
-    bumps = { { seq = 72, name = "Clap 2.0 - Probe", note = "Clap 2.0", ev = { { 1, "Top", 1 } } } } })
+    bumps = { { seq = 72, name = "Clap 2.0 - Probe", note = "Clap 2.0", ev = { { 1, "Top", 1, "r" } } } } })
   local r = P.apply(d)
   eq(r.ok, true, "Sync mit Punkten im Namen ok")
   eq(#r.warnings, 0, "keine Warnung wegen bereinigter Namen")
@@ -448,7 +448,7 @@ section("Altes Namensschema und Tags", function()
   -- altes Schema "Opening - Main" wird beim nächsten Sync zu "Main - Opening"
   local o = sync_doc({ project = { id = "{O}", name = "Opening" }, tc = { no = 1, name = "Opening", offset = 0, duration = 10 },
     main = { seq = 11, name = "Opening - Main", trigger = "Go+", markers = mk },
-    bumps = { { seq = 12, name = "Opening - Clap", note = "Clap", ev = { { 1, "Top", 1 } } } } })
+    bumps = { { seq = 12, name = "Opening - Clap", note = "Clap", ev = { { 1, "Top", 1, "r" } } } } })
   P.apply(o)
   o.main.name, o.bumps[1].name = "Main - Opening", "Clap - Opening"
   P.apply(o)
@@ -475,7 +475,7 @@ section("Altes Namensschema und Tags", function()
   -- Übernahme durch ein anderes Projekt: dessen Tag ersetzt den alten
   o.tag = "Opening"; P.apply(o)
   P.apply(sync_doc({ project = { id = "{L}", name = "Laser" }, tag = "Laser",
-    tc = { no = 2, name = "Laser", offset = 0, duration = 10 }, bumps = { { seq = 12, name = "Clap - Laser", note = "Clap", ev = { { 1, "Top", 1 } } } } }))
+    tc = { no = 2, name = "Laser", offset = 0, duration = 10 }, bumps = { { seq = 12, name = "Clap - Laser", note = "Clap", ev = { { 1, "Top", 1, "r" } } } } }))
   check(has(12, "Laser") and not has(12, "Opening"), "Übernahme tauscht den Projekt-Tag")
 end)
 
@@ -483,7 +483,7 @@ section("Eingaben und Schutz", function()
   -- Eingaben aus dem Netz prüfen, bevor irgendetwas geändert wird (welche Dokumente: protocol_test)
   local rb
   local bad = sync_doc({ tc = { no = 1, name = "x", offset = 0, duration = 10 },
-    bumps = { { seq = 12, ev = { { 1, "Top", 1 } } }, { seq = 13, ev = { { 1, "Top; Delete", 1 } } } } })
+    bumps = { { seq = 12, ev = { { 1, "Top", 1, "r" } } }, { seq = 13, ev = { { 1, "Top; Delete", 1, "r" } } } } })
   eq(writes(function() rb = P.apply(bad) end), 0, "abgelehntes Dokument: kein Schreibvorgang, auch nicht für den gültigen Teil")
   eq(rb.ok, false, "abgelehntes Dokument gemeldet")
 
@@ -495,7 +495,7 @@ section("Eingaben und Schutz", function()
   local old = g:Append("Track"); old.props.Note = "ReaperSync"; old.props.Target = MA.seqs[80]
   old:Append("TimeRange"):Append("CmdSubTrack"):Append("CmdEvent").time = "1"
   P.apply(sync_doc({ project = O, tc = { no = 5, name = "x", offset = 0, duration = 10 },
-    bumps = { { seq = 81, name = "Kick - Opening", note = "Kick", ev = { { 2, "Top", 1 } } } } }))
+    bumps = { { seq = 81, name = "Kick - Opening", note = "Kick", ev = { { 2, "Top", 1, "r" } } } } }))
   eq(#events_of(old), 1, "alter Track eines unbekannten Projekts bleibt gefüllt")
 
   -- eigener Track hat Vorrang vor einem von Hand angelegten Track mit demselben Ziel
@@ -504,13 +504,13 @@ section("Eingaben und Schutz", function()
   local ht = hand:Append("Track"); ht.props.Target = MA.seqs[81]
   ht:Append("TimeRange"):Append("CmdSubTrack"):Append("CmdEvent").time = "7"
   P.apply(sync_doc({ project = O, tc = { no = 5, name = "x", offset = 0, duration = 10 },
-    bumps = { { seq = 81, name = "Kick - Opening", note = "Kick", ev = { { 2, "Top", 1 }, { 3, "Top", 1 } } } } }))
+    bumps = { { seq = 81, name = "Kick - Opening", note = "Kick", ev = { { 2, "Top", 1, "r" }, { 3, "Top", 1, "r" } } } } }))
   eq(#events_of(ht), 1, "Hand-Track bleibt unverändert")
   eq(#events_of(own), 2, "eigener Track bekommt die Events")
 
   -- Ziel per Handle, wenn MA den Namenspfad nicht auflöst
   local rs = P.apply(sync_doc({ project = O, tc = { no = 6, name = "x", offset = 0, duration = 10 },
-    bumps = { { seq = 82, name = "AC/DC - Opening", note = "AC/DC", ev = { { 1, "Top", 1 } } } } }))
+    bumps = { { seq = 82, name = "AC/DC - Opening", note = "AC/DC", ev = { { 1, "Top", 1, "r" } } } } }))
   eq(rs.ok, true, "Sync mit / im Namen ok")
   check(track_for(MA.tcs[6], MA.seqs[82]) ~= nil, "Track-Ziel per Handle gesetzt")
 
@@ -524,7 +524,7 @@ section("Eingaben und Schutz", function()
   local rf
   local stores = writes(function()
     rf = P.apply(sync_doc({ project = O, tc = { no = 5, name = "x", offset = 0, duration = 10 },
-      bumps = { { seq = 99, name = "X - Opening", note = "X", ev = { { 1, "Top", 1 } } } } }))
+      bumps = { { seq = 99, name = "X - Opening", note = "X", ev = { { 1, "Top", 1, "r" } } } } }))
   end, function(e) return e.op == "Cmd" and e.text:find("^Store Sequence") ~= nil end)
   MA.pool = keep
   eq(stores, 0, "kein Store Sequence")
@@ -535,7 +535,7 @@ end)
 section("Vergebene Namen", function()
   seq(90, "Clap - Opening") -- Name schon vergeben
   local d = sync_doc({ project = { id = "{O}", name = "Opening" }, tc = { no = 1, name = "Opening", offset = 0, duration = 10 },
-    bumps = { { seq = 91, name = "Clap - Opening", note = "Clap", ev = { { 1, "Top", 1 } } } } })
+    bumps = { { seq = 91, name = "Clap - Opening", note = "Clap", ev = { { 1, "Top", 1, "r" } } } } })
   P.apply(d)
   MA.seqs[91].name = "Clap - Opening#2" -- wie MA bei doppeltem Namen
   local r
@@ -557,7 +557,7 @@ end)
 section("Listen geändert", function()
   -- MA meldet, wann sich Namen oder Besitzer geändert haben
   local d = sync_doc({ project = { id = "{LC}", name = "Opening" }, tc = { no = 1, name = "Opening", offset = 0, duration = 10 },
-    bumps = { { seq = 12, name = "Clap - Opening", note = "Clap", ev = { { 1, "Top", 1 } } } } })
+    bumps = { { seq = 12, name = "Clap - Opening", note = "Clap", ev = { { 1, "Top", 1, "r" } } } } })
   eq(P.apply(d).lists_changed, true, "erster Sync: Listen geändert")
   eq(P.apply(d).lists_changed, nil, "gleicher Sync: Listen unverändert")
   d.project.name = "Show"
@@ -580,7 +580,7 @@ section("Server", function()
 
   -- großer Sync in Teilen, Teile rückwärts; der Sync schreibt Events, eine erneute Anwendung fiele auf
   local doc = sync_doc({ project = { id = "{P}", name = "x" }, tc = { no = 9, name = "x", offset = 0, duration = 10 },
-    bumps = { { seq = 30, ev = { { 1, "Top", 1 } } } }, pad = string.rep("x", 20000) })
+    bumps = { { seq = 30, ev = { { 1, "Top", 1, "r" } } } }, pad = string.rep("x", 20000) })
   local parts = packets({ t = "sync", id = "abc", doc = doc })
   check(#parts > 1, "großer Sync geteilt")
   local backwards = {}
@@ -784,7 +784,7 @@ end)
 ---------------------------------------------------------------- MA lässt einen neuen Track zunächst leer
 section("Leerer neuer Track", function()
   seq(25, "Kick 1")
-  local doc = sync_doc({ tc = { no = 70, name = "T", offset = 0, duration = 20 }, bumps = { { seq = 25, ev = { { 1, "Top", 1 }, { 2, "Top", 1 } } } } })
+  local doc = sync_doc({ tc = { no = 70, name = "T", offset = 0, duration = 20 }, bumps = { { seq = 25, ev = { { 1, "Top", 1, "r" }, { 2, "Top", 1, "r" } } } } })
   MA.lost_fills = 1
   local r = P.apply(doc)
   eq(#events_of(track_for(MA.tcs[70], MA.seqs[25])), 2, "leer gebliebener Track beim nächsten Versuch befüllt")
@@ -946,7 +946,7 @@ end)
 ---------------------------------------------------------------- Executors: Main auf 2xx (zwei hoch), Bumps ab 1xx
 section("Executors", function()
   local foreign = seq(99, "Fremd")
-  local function bump(no, key) return { seq = no, key = key, ev = { { 1, key, 1 }, { 2, key, 0 } } } end
+  local function bump(no, key) return { seq = no, key = key, ev = { { 1, key, 1, "r" }, { 2, key, 0, "r" } } } end
   local markers = { { id = "{A}", name = "Start", t = 0 } }
   local doc = sync_doc({ tc = { no = 80, name = "T", offset = 0, duration = 20 },
     main = { seq = 40, name = "Main", trigger = "Go+", markers = markers },
@@ -1023,4 +1023,104 @@ section("Executors", function()
   -- ohne exec ändert sich nichts an Executors
   doc.exec = nil
   eq(writes(function() P.apply(doc) end, inside(MA.pages[3])), 0, "ohne Page: nichts an Executors")
+end)
+
+---------------------------------------------------------------- Bump-Actions: Press und Unpress, Änderungen in MA
+section("Bump-Actions", function()
+  local s25 = seq(25, "Kick")
+  user_cue(s25, 1, "Eins"); user_cue(s25, 2, "Zwei")
+  local tc_doc = { no = 90, name = "T", offset = 0, duration = 30 }
+  -- Kick (Note 60): Press Temp, Unpress Loslassen; Snare (Note 62): Press Goto 1, Unpress Goto 2, auf Sequenz 26
+  local function doc_with(kick, snare)
+    return sync_doc({ tc = tc_doc, bumps = {
+      { seq = 25, key = "Temp", ev = kick },
+      { seq = 26, key = "Goto", ev = snare or { { 1, "Goto", 1, "62p", 1 }, { 1.5, "Goto", 1, "62u", 2 } } } } })
+  end
+  local kick = { { 1, "Temp", 1, "60p" }, { 2, "Temp", 0, "60u" }, { 3, "Temp", 1, "60p" }, { 4, "Temp", 0, "60u" } }
+  local s26 = seq(26, "Snare")
+  user_cue(s26, 1, "A"); user_cue(s26, 2, "B")
+  local r = P.apply(doc_with(kick))
+  eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
+  local tc = MA.tcs[90]
+  local function tokens(s)
+    local t = {}
+    for _, e in ipairs(events_of(track_for(tc, s))) do
+      t[#t + 1] = string.format("%s:%s%s", e.time, e.props.Token, e.props.Status == "Off" and "~" or "")
+    end
+    return table.concat(t, " ")
+  end
+  eq(tokens(s25), "1.000:Temp 2.000:Temp~ 3.000:Temp 4.000:Temp~", "Press und Release")
+  local snare = events_of(track_for(tc, s26))
+  eq(snare[1].props.CueDestination, cue_at(s26, 1), "Press: Goto Cue 1")
+  eq(snare[2].props.CueDestination, cue_at(s26, 2), "Unpress: Goto Cue 2")
+  check(mentions(track_for(tc, s25).props.Note, "[ReaperSync-Act:60p=Temp;60u=Temp~]"), "Track-Notiz trägt die geschriebenen Actions")
+
+  -- Abfrage: Actions der eigenen Bump-Tracks
+  local q = P.times_reply({ id = "q1", tc = 90, pid = "{TEST}" })
+  eq(q.tc, 90, "Abfrage nennt den Timecode")
+  eq(table.concat(q.bumps["25"].ev["Temp~"], ","), "2000,4000", "Release-Events in ms")
+  eq(table.concat(q.bumps["26"].ev["Goto 2"], ","), "1500", "Goto mit Ziel-Cue")
+  eq(q.bumps["25"].b["60u"], "Temp~", "zuletzt geschrieben")
+  eq(P.times_reply({ id = "q2", tc = 90, pid = "{ANDERS}" }).bumps["25"], nil, "fremdes Projekt: keine Bumps")
+
+  -- in MA geändert: Press → Top, Release → Go+ (wie im Timecode-Editor)
+  local ev = events_of(track_for(tc, s25))
+  MA.set_token(ev[1], "Top"); MA.set_token(ev[3], "Top")
+  MA.set_token(ev[2], "Go+"); MA.set_token(ev[4], "Go+")
+  local facts = protocol.bump_facts(kick, P.times_reply({ id = "q3", tc = 90, pid = "{TEST}" }).bumps["25"], 0)
+  eq(facts["60p"].ma .. " " .. facts["60u"].ma, "Top Go+", "Reaper erkennt die Änderung")
+  eq(protocol.action_state(facts["60u"]), "drift", "als Änderung in MA")
+
+  r = P.apply(doc_with(kick))
+  eq(tokens(s25), "1.000:Top 2.000:Go+ 3.000:Top 4.000:Go+", "der Sync überschreibt die Änderung in MA nicht")
+  check(mentions(r.msg, "2 Bump-Actions in MA geändert"), "Meldung nennt die Änderung: " .. r.msg)
+  check(mentions(track_for(tc, s25).props.Note, "60u=Temp~"), "zuletzt geschrieben bleibt")
+
+  -- Reaper verschiebt eine Note und fügt eine hinzu: die Action aus MA gilt auch dafür
+  local moved = { { 1, "Temp", 1, "60p" }, { 2, "Temp", 0, "60u" }, { 3.5, "Temp", 1, "60p" }, { 4.5, "Temp", 0, "60u" },
+    { 6, "Temp", 1, "60p" }, { 7, "Temp", 0, "60u" } }
+  P.apply(doc_with(moved))
+  eq(tokens(s25), "1.000:Top 2.000:Go+ 3.500:Top 4.500:Go+ 6.000:Top 7.000:Go+", "neue Events bekommen die Action aus MA")
+
+  -- nur ein Event in MA geändert: gemischt, dieses eine bleibt
+  P.apply(sync_doc({ tc = tc_doc, force_bumps = { "60p", "60u" }, bumps = { { seq = 25, key = "Temp", ev = kick } } }))
+  eq(tokens(s25), "1.000:Temp 2.000:Temp~ 3.000:Temp 4.000:Temp~", "force_bumps schreibt die Actions aus Reaper")
+  ev = events_of(track_for(tc, s25))
+  MA.set_token(ev[4], "Go-")
+  facts = protocol.bump_facts(kick, P.times_reply({ id = "q4", tc = 90, pid = "{TEST}" }).bumps["25"], 0)
+  check(facts["60u"].mixed and facts["60u"].ma == "Go-" and facts["60u"].k == 1 and facts["60u"].n == 2, "gemischt: 1 von 2 geändert")
+  P.apply(doc_with(kick))
+  eq(tokens(s25), "1.000:Temp 2.000:Temp~ 3.000:Temp 4.000:Go-", "das geänderte Event bleibt, die anderen aus Reaper")
+
+  -- Reaper ändert die Action, MA hat noch die zuletzt geschriebene: schreiben
+  P.apply(sync_doc({ tc = tc_doc, force_bumps = { "60u" }, bumps = { { seq = 25, key = "Temp", ev = kick } } }))
+  local top_go = { { 1, "Top", 1, "60p" }, { 2, "Go+", 1, "60u" }, { 3, "Top", 1, "60p" }, { 4, "Go+", 1, "60u" } }
+  r = P.apply(doc_with(top_go))
+  eq(tokens(s25), "1.000:Top 2.000:Go+ 3.000:Top 4.000:Go+", "Änderung in Reaper wird geschrieben")
+  check(not mentions(r.msg, "Bump-Action"), "keine Meldung über Änderungen in MA")
+  check(mentions(track_for(tc, s25).props.Note, "60p=Top;60u=Go+"), "neue Actions in der Track-Notiz")
+
+  -- Track von vor 4.10.0 (ohne Actions in der Notiz): eine Abweichung gilt als Änderung in MA
+  local t25 = track_for(tc, s25)
+  t25.props.Note = t25.props.Note:gsub("\n?%[ReaperSync%-Act:[^%]]*%]", "")
+  r = P.apply(doc_with(kick))
+  eq(tokens(s25), "1.000:Top 2.000:Go+ 3.000:Top 4.000:Go+", "ohne zuletzt geschriebene Actions nichts überschrieben")
+  check(mentions(t25.props.Note, "[ReaperSync-Act:]"), "keine Rolle mit bekannter Action: " .. t25.props.Note)
+
+  -- fehlender Ziel-Cue: Hinweis
+  r = P.apply(doc_with(kick, { { 1, "Goto", 1, "62p", 7 } }))
+  check(has_warning(r, "Sequenz 26", "Cue 7", "Goto"), "Hinweis: Ziel-Cue fehlt")
+
+  -- Swop heißt in MA Swap, als Token im Timecode wie als Taste
+  P.apply(sync_doc({ tc = tc_doc, force_bumps = { "60p", "60u" },
+    bumps = { { seq = 25, key = "Swop", ev = { { 1, "Swop", 1, "60p" }, { 2, "Swop", 0, "60u" } } } } }))
+  eq(tokens(s25), "1.000:Swap 2.000:Swap~", "Swop als Swap geschrieben")
+  -- Event ohne Token (alte Version schrieb "Swop", MA setzt ihn nicht): zählt nicht als Änderung in MA
+  for _, e in ipairs(events_of(track_for(tc, s25))) do e.props.Token, e.props.Status = nil, nil end
+  t25 = track_for(tc, s25)
+  t25.props.Note = t25.props.Note:gsub("\n?%[ReaperSync%-Act:[^%]]*%]", "")
+  P.apply(sync_doc({ tc = tc_doc, bumps = { { seq = 25, key = "Swop", ev = { { 1, "Swop", 1, "60p" }, { 2, "Swop", 0, "60u" } } } } }))
+  eq(tokens(s25), "1.000:Swap 2.000:Swap~", "Events ohne Token neu geschrieben")
+  q = P.times_reply({ id = "q5", tc = 90, pid = "{TEST}" })
+  check(q.bumps["25"].ev["Swop"] ~= nil and q.bumps["25"].ev["Swop~"] ~= nil, "und als Swop zurückgemeldet")
 end)

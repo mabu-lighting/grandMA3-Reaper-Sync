@@ -27,7 +27,8 @@ function M.new(deps)
     S = nil, R = nil,
     last_sig = nil,  -- Signatur des zuletzt gesendeten Dokuments (Live sendet dasselbe nicht noch einmal)
     result = nil,    -- letztes Ergebnis von MA
-    times = nil,     -- Cues der Main-Sequenz in MA: {seq=, cues={[Marker-ID]={n, fn, f, d, b}}} (protocol.lua: TIMES)
+    times = nil,     -- Stand in MA: {seq=, cues={[Marker-ID]={n, fn, f, d, b}}, tc=, off=, bumps=}
+                     -- (protocol.lua: TIMES, Bump-Actions)
     live_base = nil, -- Stand beim Betreten: bis er sich ändert, sendet Live nichts (Tab-Wechsel sendet nie)
     memory = {},     -- [Projekt-ID] = {sig, result, live_off}
     sending_pid = nil, -- Projekt-ID des laufenden Syncs
@@ -93,7 +94,7 @@ end
 function M:is_current() return self.last_sig ~= nil and self.last_sig == self.R.sig end
 
 -- extra: Felder für diesen einen Sync (protocol.lua, Sync-Dokument: takeover, force_names, drop_follow, force_times,
--- exec). Prüft das Dokument wie das Plugin; was MA ablehnen würde, wird gar nicht erst gesendet.
+-- force_bumps, exec). Prüft das Dokument wie das Plugin; was MA ablehnen würde, wird gar nicht erst gesendet.
 local function send(self, extra)
   if not self:can_sync() then return end
   local doc = {}
@@ -258,6 +259,106 @@ end
 -- "In Cue schreiben": Zeiten aus Reaper über die Änderung in MA schreiben
 function M:write_times(ids) send(self, { force_times = ids }) end
 
+---------------------------------------------------------------------------
+-- Bump-Actions: Abgleich mit MA (protocol.lua: Bump-Actions)
+---------------------------------------------------------------------------
+
+-- Bump-Actions in MA geändert (protocol.action_state "drift"), je Rolle:
+-- { {role=, pitch=, unpress=bool, name=, want=, ma=, k=, n=, mixed=true|nil}, ... } nach Tonhöhe, Press vor Unpress.
+-- Leer ohne Verbindung oder ohne Antwort für den Timecode des Songs.
+function M:bump_drifts()
+  local out, t = {}, self.times
+  if not (t and self.deps.net.connected == true and t.tc == self.S.tc_no and type(t.bumps) == "table") then return out end
+  local shift = protocol.tc_shift(self.R.doc.tc.offset, t.off)
+  for _, b in ipairs(self.R.doc.bumps) do
+    local rep = t.bumps[tostring(b.seq)]
+    for role, f in pairs(rep and protocol.bump_facts(b.ev, rep, shift) or {}) do
+      if protocol.action_state(f) == "drift" then
+        local pitch = math.tointeger(tonumber(role:sub(1, -2)))
+        local info = pitch and self.R.pitches[pitch]
+        out[#out + 1] = { role = role, pitch = pitch, unpress = role:sub(-1) == "u",
+          name = core.bump_label(pitch, info and info.label, self.S.bumps[pitch] and self.S.bumps[pitch].label),
+          want = f.want, ma = f.ma, k = f.k, n = f.n, mixed = f.mixed }
+      end
+    end
+  end
+  table.sort(out, function(a, b)
+    if a.pitch ~= b.pitch then return (a.pitch or -1) < (b.pitch or -1) end
+    return not a.unpress and b.unpress
+  end)
+  return out
+end
+
+-- Kann Reaper die Action eines Eintrags aus bump_drifts übernehmen? (Token bekannt; Release nur am Note-Ende)
+function M.adoptable(d)
+  local token, on = protocol.parse_action(d.ma)
+  local trig = token and protocol.TRIGGER[token]
+  if not trig then return false end
+  if d.unpress then return on or trig.release == true end
+  return on
+end
+
+-- Die Action aus MA in den Eintrag b schreiben. false, wenn Reaper sie nicht abbilden kann (Token, den Reaper nicht
+-- kennt; Release als Press). Ein Press ändert nicht, was am Note-Ende passiert: ohne eigene Wahl wird die bisherige
+-- Unpress-Action fest eingetragen.
+local function adopt_action(b, d)
+  if not M.adoptable(d) then return false end
+  local token, on, cue = protocol.parse_action(d.ma)
+  local trig = protocol.TRIGGER[token]
+  if not d.unpress then
+    if b.off == nil then
+      local off = core.off_of(b)
+      b.off = off == core.OFF_RELEASE and protocol.action(b.trigger, false) or off
+    end
+    b.trigger, b.cue = token, trig.cue and (cue or core.DEFAULT_CUE) or b.cue
+    if b.off == protocol.action(token, false) then b.off = core.OFF_RELEASE end
+    return true
+  end
+  if on then
+    b.off, b.off_cue = token, trig.cue and (cue or core.DEFAULT_CUE) or b.off_cue
+  else
+    b.off = token == b.trigger and core.OFF_RELEASE or protocol.action(token, false)
+  end
+  return true
+end
+
+-- "Übernehmen": die Actions aus MA für diese Rollen in die Bumps schreiben (Press vor Unpress).
+-- Gibt die Einträge aus bump_drifts zurück, die Reaper nicht abbilden kann.
+function M:adopt_bumps(roles)
+  local want, skipped, any = {}, {}, false
+  for _, r in ipairs(roles) do want[r] = true end
+  for _, d in ipairs(self:bump_drifts()) do
+    local b = want[d.role] and d.pitch and self.S.bumps[d.pitch]
+    if b then
+      if adopt_action(b, d) then any = true else skipped[#skipped + 1] = d end
+    end
+  end
+  if any then self:changed() end
+  return skipped
+end
+
+-- "In MA schreiben": Actions aus Reaper über die Änderung in MA schreiben
+function M:write_bumps(roles) send(self, { force_bumps = roles }) end
+
+-- Alles, was in MA geändert wurde (Fade/Delay und Bump-Actions), auf einmal
+local function all_ids(self)
+  local ids, roles = {}, {}
+  for _, d in ipairs(self:drifts()) do ids[#ids + 1] = d.id end
+  for _, d in ipairs(self:bump_drifts()) do roles[#roles + 1] = d.role end
+  return ids, roles
+end
+
+function M:adopt_all()
+  local ids, roles = all_ids(self)
+  if #ids > 0 then self:adopt(ids) end
+  return #roles > 0 and self:adopt_bumps(roles) or {}
+end
+
+function M:write_all()
+  local ids, roles = all_ids(self)
+  send(self, { force_times = #ids > 0 and ids or nil, force_bumps = #roles > 0 and roles or nil })
+end
+
 function M:set_live(on)
   self.S.live = on
   if on then self.last_sig, self.live_base = nil, nil end
@@ -280,7 +381,8 @@ function M:tick(proj, path, change_count)
   local now = self.deps.clock()
   if tab_key(proj, path) ~= self.key then self:enter(proj, path) end
   if change_count ~= self.last_change then self.last_change, self.dirty_at = change_count, now end
-  self.deps.net:watch_times(self:main_active() and self.S.main.seq or nil)
+  local S = self.S
+  self.deps.net:watch_times({ seq = self:main_active() and S.main.seq or nil, tc = S.tc_no, pid = S.project_id })
   if (self.dirty_at and now - self.dirty_at > M.DEBOUNCE) or (self.S.live and now - self.last_analyze > M.LIVE_RECHECK) then
     self.dirty_at = nil
     self:refresh()

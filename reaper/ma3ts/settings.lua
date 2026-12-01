@@ -23,7 +23,8 @@ function M.defaults()
     main = { enabled = true, seq = nil, trigger = protocol.MAIN_TRIGGERS[1],
       fade_unit = "keep", fade = 0, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | id aus core.UNITS
       flags = true },               -- Fade und Delay als Fahnen in der Ruler-Lane "MA3 Fades" (ma3ts.flags)
-    bumps = {},           -- [Tonhöhe] = { seq=, trigger=, cue=, enabled=, label= } (im Projekt: Schlüssel als Text)
+    bumps = {},           -- [Tonhöhe] = { seq=, trigger=, cue=, off=, off_cue=, enabled=, label= } (im Projekt: Schlüssel
+                          -- als Text); trigger/cue = Press, off/off_cue = Unpress (core.off_of)
     tc_mode = "auto", tc_manual = "00:00:00:00",
     track_filter = "", skip_muted = true, skip_muted_tracks = false, skip_hash_markers = true,
     live = false,

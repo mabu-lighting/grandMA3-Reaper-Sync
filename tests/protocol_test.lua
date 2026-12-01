@@ -137,8 +137,8 @@ do
     return { v = protocol.VERSION, project = { id = "{P}", name = "Opening" },
       tc = { no = 2, name = "Opening", offset = 3600, duration = 60, slot = "selected", slot_offset = 3600 },
       main = { seq = 40, name = "Main", trigger = "Go+", markers = { { id = "{A}", name = "A", t = 1, fade = 1, delay = 0 } } },
-      bumps = { { seq = 30, key = "Temp", cue = 4, ev = { { 1, "Temp", 1 }, { 2, "Temp", 0 } } } },
-      exec = { page = 3, wing = 2 }, drop_follow = { "{A}" }, force_times = { "{A}" } }
+      bumps = { { seq = 30, key = "Goto", ev = { { 1, "Goto", 1, "60p", 4 }, { 2, "Temp", 0, "60u" } } } },
+      exec = { page = 3, wing = 2 }, drop_follow = { "{A}" }, force_times = { "{A}" }, force_bumps = { "60u" } }
   end
   eq(protocol.check_doc(base()), nil, "vollständiges Dokument angenommen")
   local rejected = {
@@ -162,7 +162,11 @@ do
     { "Event-Trigger mit Befehl", function(d) d.bumps[1].ev[1][2] = "Top; Delete" end },
     { "negative Event-Zeit", function(d) d.bumps[1].ev[1][1] = -5 end },
     { "unbekannte Taste", function(d) d.bumps[1].key = "Blink" end },
-    { "Goto-Cue 0", function(d) d.bumps[1].cue = 0 end },
+    { "Goto-Cue 0", function(d) d.bumps[1].ev[1][5] = 0 end },
+    { "Event ohne Rolle", function(d) d.bumps[1].ev[1][4] = nil end },
+    { "Rolle zu lang", function(d) d.bumps[1].ev[1][4] = "123456789" end },
+    { "Event weder Press noch Release", function(d) d.bumps[1].ev[1][3] = 2 end },
+    { "Rolle zum Überschreiben leer", function(d) d.force_bumps = { "" } end },
     { "drop_follow mit Zahl", function(d) d.drop_follow = { 5 } end },
     { "drop_follow als Text", function(d) d.drop_follow = "{A}" end },
     { "force_times ohne Marker-ID", function(d) d.force_times = { "" } end },
@@ -192,4 +196,49 @@ do
   n, ok = cut("ab" .. string.rep("€", 50))
   check(ok and n == "ab" .. string.rep("€", 39), "€ verschoben: 39 ganze Zeichen")
   eq(protocol.ma_name(string.rep("a", 119) .. " b"), string.rep("a", 119), "gekürzt ohne Leerzeichen am Ende")
+end
+
+---------------------------------------------------------------- Bump-Actions: Text, Zuordnung über die Zeit, Stand
+do
+  eq(protocol.action("Temp", false), "Temp~", "Release")
+  eq(protocol.action("Goto", true, 2.5), "Goto 2.5", "mit Ziel-Cue")
+  eq(protocol.action("", true), "", "nichts")
+  for _, a in ipairs({ "Top", "Temp~", "Goto 2", "Goto 2.125", "Go+", ">>>", "Swap~" }) do
+    local t, on, cue = protocol.parse_action(a)
+    eq(protocol.action(t, on, cue), a, "parse_action kehrt action um: " .. a)
+  end
+  eq(protocol.parse_action(""), nil, "nichts → nil")
+  eq(protocol.ma_token("Swop"), "Swap", "Swop heißt in MA Swap")
+  eq(protocol.token_of_ma("Swap"), "Swop", "und zurück")
+  eq(protocol.token_of_ma("Learn"), "Learn", "unbekannter Token bleibt")
+  eq(protocol.tc_shift(10, 10.3), 0, "kleine Abweichung des Offsets: keine Verschiebung")
+  eq(protocol.tc_shift(10, 4), 6, "Verschiebung")
+
+  local want = { { 1, "Top", 1, "60p" }, { 2, "Go+", 1, "60u" }, { 3, "Top", 1, "60p" }, { 3, "Go+", 1, "61u" } }
+  -- gleiche Zeit: zuerst dieselbe Action wie in Reaper
+  local by = protocol.match_events(want, { Top = { 1000, 3000 }, ["Go+"] = { 2001, 3000 } }, 0)
+  eq(table.concat({ by[1], by[2], by[3], by[4] }, " "), "Top Go+ Top Go+", "Zuordnung über Zeit und Action")
+  by = protocol.match_events(want, { Top = { 1000 }, ["Go+"] = { 2003 } }, 0)
+  eq(by[2], nil, "mehr als MATCH_MS daneben: kein Gegenstück")
+  by = protocol.match_events(want, { Top = { 6000 } }, 5)
+  eq(by[1], "Top", "Verschiebung des Timecodes gilt")
+
+  local rep = { b = { ["60p"] = "Top", ["60u"] = "Go+" }, ev = { Top = { 1000, 3000 }, ["Go-"] = { 2000 } } }
+  local f = protocol.bump_facts(want, rep, 0)
+  eq(f["60u"].ma, "Go-", "geänderte Action")
+  eq(protocol.action_state(f["60u"]), "drift", "in MA geändert")
+  eq(protocol.action_state(f["60u"], true), "write", "überschreiben auf Wunsch")
+  eq(protocol.action_state(f["60p"]), "same", "unverändert")
+  eq(f["61u"], nil, "ohne Gegenstück in MA: kein Stand")
+  -- Reaper hat geändert, MA hat noch das zuletzt Geschriebene
+  f = protocol.bump_facts({ { 1, "Temp", 1, "60p" } }, { b = { ["60p"] = "Top" }, ev = { Top = { 1000 } } }, 0)
+  eq(protocol.action_state(f["60p"]), "write", "Änderung in Reaper wird geschrieben")
+  -- ohne zuletzt Geschriebenes (Track von vor 4.10.0)
+  f = protocol.bump_facts({ { 1, "Temp", 1, "60p" } }, { ev = { Top = { 1000 } } }, 0)
+  eq(protocol.action_state(f["60p"]), "drift", "ohne Stand gilt eine Abweichung als Änderung in MA")
+  -- gemischt: ein Teil geändert, auch wenn der Rest dem zuletzt Geschriebenen entspricht
+  f = protocol.bump_facts({ { 1, "Temp", 1, "60p" }, { 2, "Temp", 1, "60p" }, { 3, "Temp", 1, "60p" } },
+    { b = { ["60p"] = "Top" }, ev = { Top = { 1000, 2000 }, Kill = { 3000 } } }, 0)
+  check(f["60p"].mixed and f["60p"].ma == "Top" and f["60p"].k == 2, "gemischt: häufigste Abweichung")
+  eq(protocol.action_state(f["60p"]), "drift", "gemischt gilt als Änderung in MA")
 end

@@ -11,12 +11,13 @@
 --   * Main-Sequenz: ein Cue pro Reaper-Marker (über die Marker-ID dauerhaft verknüpft, Inhalt bleibt erhalten),
 --     im Timecode ein Go+/Goto-Event mit fester Cue-Destination pro Marker. Fade und Delay aus Reaper; eine in MA
 --     geänderte Zeit bleibt stehen, Reaper zeigt die Abweichung (Abfrage "times").
---   * Bumps: pro Sequenz ein Track mit den Trigger-Events (Temp/Flash/Swop mit Release).
+--   * Bumps: pro Sequenz ein Track mit den Events der Noten: Press am Anfang, Unpress (Release oder ein anderer
+--     Trigger) am Ende. Eine in MA geänderte Action bleibt stehen, Reaper zeigt die Abweichung (Abfrage "times").
 -- Vorhandene Tracks (egal in welcher TrackGroup) werden befüllt, alles andere im Timecode bleibt unverändert.
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.9.0"
+local VERSION = "4.10.0"
 
 local socket_ok, socket = pcall(require, "socket")
 local json_ok, json = pcall(require, "json")
@@ -29,12 +30,13 @@ local PROTOCOL = (function()
 -- tests/protocol_test.lua prüft die Kopie.
 --
 -- Nachrichten sind JSON-Tabellen mit Feld t:
---   Reaper → MA: hello {v} | list {what, from} | sync {id, doc} | times {id, seq}
+--   Reaper → MA: hello {v} | list {what, from} | sync {id, doc} | times {id, seq, tc, pid}
 --   MA → Reaper: hello {v, show, ma, plugin} | list {what, from, items, next} | missing {id, parts}
 --                | result {id, ok, msg, warnings, lists_changed, times, unfollowed, conflict, conflicts}
---                | times {id, seq, cues} | transport {cmd} | auth {reason}
+--                | times {id, seq, cues, tc, off, bumps} | transport {cmd} | auth {reason}
 --   Listen: LISTS, Einträge list_item. Sync-Dokument (doc): Abschnitt "Sync-Dokument" unten. Cue-Zeiten (times,
---   cues): TIMES, dort auch unfollowed und conflicts. Fehlende Teile (part) fordert MA mit missing an.
+--   cues): TIMES, dort auch unfollowed und conflicts. Bump-Actions (tc, off, bumps): Abschnitt "Bump-Actions".
+--   Fehlende Teile (part) fordert MA mit missing an.
 -- Eine Nachricht über MAX_DGRAM Bytes geht in Teilen {t="part", id, i, n, d}; der Empfänger setzt sie mit
 -- assembler() wieder zusammen.
 --
@@ -47,7 +49,7 @@ local PROTOCOL = (function()
 
 local M = {}
 
-M.VERSION = 6
+M.VERSION = 7
 
 -- LuaSocket liest ohne Größenangabe nur 8192 Bytes, macOS sendet höchstens 9216 Bytes je Paket (gemessen).
 -- Darum lesen beide Seiten mit RECV_SIZE und senden höchstens MAX_DGRAM.
@@ -91,14 +93,21 @@ function M.ma_name(s)
 end
 
 -- Trigger, die grandMA3 im Timecode als Token kennt.
--- release: Note-Ende erzeugt ein Release (Taste loslassen). cue: braucht eine Ziel-Cue-Nummer.
+-- release: Token mit Status (Press = On, Release = Off); MA führt ihn aus, solange er gedrückt ist.
+-- cue: braucht eine Ziel-Cue-Nummer. ma: Name des Tokens in MA, wenn er anders heißt.
+-- Gemessen in onPC 2.5.1.1: Get("Token", Enums.Roles.Display) liefert den Namen; Status gibt es nur bei Flash,
+-- Black, Temp und Swap. "Swop" kennt MA weder als Token noch als Tastenfunktion.
 M.TRIGGERS = {
-  { name = "Top" }, { name = "Go+" }, { name = "Goto", cue = true },
-  { name = "Temp", release = true }, { name = "Flash", release = true }, { name = "Swop", release = true },
-  { name = "On" }, { name = "Off" }, { name = "Toggle" },
+  { name = "Top" }, { name = "Go+" }, { name = "Go-" }, { name = "Goto", cue = true },
+  { name = "Temp", release = true }, { name = "Flash", release = true }, { name = "Swop", release = true, ma = "Swap" },
+  { name = "Black", release = true }, { name = "On" }, { name = "Off" }, { name = "Toggle" }, { name = "Pause" },
+  { name = "Kill" },
 }
-M.TRIGGER = {}
-for _, t in ipairs(M.TRIGGERS) do M.TRIGGER[t.name] = t end
+M.TRIGGER, M.TRIGGER_OF_MA = {}, {}
+for _, t in ipairs(M.TRIGGERS) do M.TRIGGER[t.name], M.TRIGGER_OF_MA[t.ma or t.name] = t, t end
+function M.ma_token(name) local t = M.TRIGGER[name]; return t and t.ma or name end
+-- Name in Reaper zu einem Token aus MA; ein Token, den Reaper nicht kennt, behält seinen Namen aus MA
+function M.token_of_ma(ma) local t = M.TRIGGER_OF_MA[ma]; return t and t.name or ma end
 M.MAIN_TRIGGERS = { "Go+", "Goto" } -- [1] ist der Standard
 M.MAIN_TRIGGER = {}
 for _, t in ipairs(M.MAIN_TRIGGERS) do M.MAIN_TRIGGER[t] = true end
@@ -176,6 +185,128 @@ end
 -- time_action für die Zeit tk (aus TIMES) des Markers m und seines Cue-Eintrags entry
 function M.time_state(m, entry, tk, force)
   return M.time_action(m[tk.key], entry[tk.short], entry.b and entry.b[tk.short], force)
+end
+
+--[[
+ Bump-Actions: Was ein Event in MA auslöst, als Text, den beide Seiten gleich vergleichen (action):
+   "Top", "Goto 2" (mit Ziel-Cue), "Temp" (Press), "Temp~" (Release, Status Off), "" (nichts).
+ Jedes Event im Dokument hat eine Rolle: Press oder Unpress einer Note ("60p", "60u"; Reaper vergibt sie).
+ MA kann am Event nichts dazu speichern (gemessen in onPC 2.5.1.1: die Note eines CmdEvents bleibt leer, der Name
+ folgt dem Token). Darum ordnet match_events die Events in MA über ihre Zeit den Events aus Reaper zu.
+ MA meldet je eigenem Bump-Track (Nachricht "times" und Ergebnis eines Syncs, Feld times):
+   tc = Timecode-Nummer, off = Offset TC Slot des Timecodes in Sekunden,
+   bumps = { ["Sequenznummer"] = { b = {[Rolle] = Action, zuletzt vom Plugin geschrieben} | nil,
+                                   ev = {[Action] = {Zeit in ms im Timecode, ...}} } }
+ Aus b, den Events in MA und den Events aus Reaper erkennen beide Seiten gleich, wer eine Action geändert hat
+ (bump_facts, action_state).
+]]
+M.RELEASE_MARK = "~"
+
+local function num_text(n) return (string.format("%.3f", n):gsub("0+$", ""):gsub("%.$", "")) end
+M.num_text = num_text
+
+-- token = Name in Reaper (oder aus MA), on = Press (true) oder Release (false), cue = Ziel-Cue oder nil
+function M.action(token, on, cue)
+  if token == nil or token == "" then return "" end
+  return token .. (on and "" or M.RELEASE_MARK) .. (cue and (" " .. num_text(cue)) or "")
+end
+
+-- → token, on, cue (Umkehrung von action); "" → nil
+function M.parse_action(a)
+  if type(a) ~= "string" or a == "" then return nil end
+  local head, cue = a:match("^(.-) ([%d%.]+)$")
+  head = head or a
+  local on = head:sub(-#M.RELEASE_MARK) ~= M.RELEASE_MARK
+  return on and head or head:sub(1, -#M.RELEASE_MARK - 1), on, tonumber(cue)
+end
+
+-- Action eines Events im Dokument {t, token, 1|0, Rolle, cue?}
+function M.ev_action(e) return M.action(e[2], e[3] == 1, e[5]) end
+
+-- Verschiebung Reaper-Zeit → Zeit im Timecode: weicht Offset TC Slot in MA um mindestens SHIFT_MIN von Reaper ab,
+-- verschiebt das Plugin alle Events, damit sie zur Musik passen.
+M.SHIFT_MIN = 0.5
+function M.tc_shift(offset, ma_offset)
+  local shift = (offset or 0) - (tonumber(ma_offset) or 0)
+  if math.abs(shift) < M.SHIFT_MIN then return 0 end
+  return shift
+end
+
+M.MATCH_MS = 2 -- Events in MA und aus Reaper gehören zusammen, wenn sie höchstens so viele ms auseinander liegen
+
+--[[
+ want = Events eines Bumps aus dem Dokument (nach Zeit sortiert), ma = ev aus der Meldung von MA,
+ shift = tc_shift, base = b aus der Meldung (nil: unbekannt).
+ Ordnet jedem Event aus Reaper höchstens ein Event in MA zu: das nächste in der Zeit, bei gleicher Zeit zuerst eines
+ mit derselben Action wie in Reaper, dann eines mit der zuletzt geschriebenen. → by = {[i] = Action in MA}
+]]
+function M.match_events(want, ma, shift, base)
+  local list = {}
+  for a, times in pairs(ma or {}) do
+    for _, ms in ipairs(times) do list[#list + 1] = { ms = ms, a = a } end
+  end
+  table.sort(list, function(x, y) if x.ms ~= y.ms then return x.ms < y.ms end return x.a < y.a end)
+  local by, used, from = {}, {}, 1
+  base = base or {}
+  for i, e in ipairs(want) do
+    local at = math.floor((e[1] + (shift or 0)) * 1000 + 0.5)
+    while from <= #list and (used[from] or list[from].ms < at - M.MATCH_MS) do from = from + 1 end
+    local own, last, pick = M.ev_action(e), base[e[4]], nil
+    for k = from, #list do
+      local c = list[k]
+      if c.ms > at + M.MATCH_MS then break end
+      if not used[k] then
+        local rank = (c.a == own and 1) or (c.a == last and 2) or 3
+        if not pick or rank < pick.rank or (rank == pick.rank and math.abs(c.ms - at) < math.abs(pick.c.ms - at)) then
+          pick = { k = k, c = c, rank = rank }
+        end
+      end
+    end
+    if pick then used[pick.k], by[i] = true, pick.c.a end
+  end
+  return by
+end
+
+--[[
+ Stand je Rolle eines Bumps: facts[Rolle] = { want = Action aus Reaper, ma = Action in MA, mixed = true | nil,
+   n = zugeordnete Events, k = davon mit Action ma, b = zuletzt geschrieben | nil, by = {[i] = Action in MA} }
+ ma ist die häufigste Action, die von Reaper abweicht; weicht keine ab, ist ma = want. Rollen ohne zugeordnetes Event
+ fehlen (Notiz in MA verschoben oder gelöscht: dann gibt es nichts zu schützen).
+]]
+function M.bump_facts(want, report, shift)
+  local by = M.match_events(want, report and report.ev, shift, report and report.b)
+  local facts = {}
+  for i, e in ipairs(want) do
+    local a = by[i]
+    if a then
+      local f = facts[e[4]]
+      if not f then
+        f = { want = M.ev_action(e), n = 0, count = {}, b = report.b and report.b[e[4]] or nil, by = {} }
+        facts[e[4]] = f
+      end
+      f.n, f.count[a], f.by[i] = f.n + 1, (f.count[a] or 0) + 1, a
+    end
+  end
+  for _, f in pairs(facts) do
+    local kinds = 0
+    f.ma, f.k = f.want, f.count[f.want] or 0
+    local best = 0
+    for a, c in pairs(f.count) do
+      kinds = kinds + 1
+      if a ~= f.want and (c > best or (c == best and a < f.ma)) then f.ma, f.k, best = a, c, c end
+    end
+    f.mixed = kinds > 1 or nil
+    f.count = nil
+  end
+  return facts
+end
+
+-- "same" | "write" | "drift" (in MA geändert: nicht überschreiben) für einen Eintrag aus bump_facts.
+-- Ohne zuletzt geschriebene Action (Track von vor 4.10.0) gilt jede Abweichung als Änderung in MA.
+function M.action_state(f, force)
+  if f.ma == f.want then return "same" end
+  if force or (f.b ~= nil and f.ma == f.b and not f.mixed) then return "write" end
+  return "drift"
 end
 
 -- Transport-Befehle aus den MA-Macros an Reaper (Macro "Reaper Play/Pause" in MA, Anzeige "MA: Play/Pause" in Reaper)
@@ -416,14 +547,17 @@ end
 --   tc = { no=, name=, offset=sek, duration=sek, slot=SLOTS | nil, slot_offset=sek | nil },
 --   main = { seq=, name=, trigger=MAIN_TRIGGERS,
 --            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
---   bumps = { {seq=, cue=?, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1|0}, ... }}, ... },
+--   bumps = { {seq=, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1|0, "60p", cue?}, ... }}, ... },
 --   takeover = true | nil,      -- Ziele trotz anderem Besitzer übernehmen
 --   force_names = true | nil,   -- alle Namen neu setzen, auch von Hand vergebene
 --   drop_follow = { Marker-ID, ... } | nil,  -- Follow-Cues dieser Marker (ohne "++") löschen
 --   force_times = { Marker-ID, ... } | nil,  -- Fade/Delay auch über eine Änderung in MA schreiben
+--   force_bumps = { Rolle, ... } | nil,      -- Bump-Actions dieser Rollen auch über eine Änderung in MA schreiben
 --   exec = { page=, wing=1..WINGS } | nil,   -- Executors zuweisen (exec_plan); bumps[i].key = Taste
 -- }
--- Marker-Zeiten fade/delay: TIMES (nil = in MA unverändert). Event: {Zeit, Trigger aus TRIGGERS, 1 = Press | 0 = Release}.
+-- Marker-Zeiten fade/delay: TIMES (nil = in MA unverändert).
+-- Event: {Zeit, Trigger aus TRIGGERS, 1 = Press | 0 = Release, Rolle, Ziel-Cue (nur bei cue-Triggern, sonst nil)}.
+-- Rolle: Abschnitt "Bump-Actions" (höchstens ROLE_MAX Zeichen).
 -- bumps[i].note: Notenname allein, nur für Shows von vor 3.0 (Migration, siehe Plugin).
 -- Timecode und Sequenzen heißen nach dem Projekt ("Opening", "Main - Opening", "Clap - Opening").
 ---------------------------------------------------------------------------
@@ -433,6 +567,12 @@ local pool_no = M.pool_no
 local function time_ok(t) return type(t) == "number" and t == t and t >= 0 and t <= 1e6 end
 local function list_ok(v, max) return v == nil or (type(v) == "table" and #v <= max) end
 local function int_in(v, lo, hi) return type(v) == "number" and v == math.floor(v) and v >= lo and v <= hi end
+M.ROLE_MAX = 8
+local function role_ok(r) return type(r) == "string" and r ~= "" and #r <= M.ROLE_MAX end
+local function ids_ok(list, ok)
+  for _, id in ipairs(list or {}) do if not ok(id) then return false end end
+  return true
+end
 
 function M.check_doc(doc)
   if type(doc) ~= "table" then return "Kein Sync-Dokument" end
@@ -467,6 +607,7 @@ function M.check_doc(doc)
   for _, id in ipairs(doc.force_times or {}) do
     if type(id) ~= "string" or id == "" then return "Cue zum Überschreiben ohne Marker-ID" end
   end
+  if not list_ok(doc.force_bumps, 5000) or not ids_ok(doc.force_bumps, role_ok) then return "Ungültige Bump-Rollen zum Überschreiben" end
   local ex = doc.exec
   if ex ~= nil then
     if type(ex) ~= "table" or not int_in(ex.page, 1, M.MAX_PAGE) then return "Ungültige Page " .. tostring(type(ex) == "table" and ex.page) end
@@ -475,12 +616,14 @@ function M.check_doc(doc)
   if not list_ok(doc.bumps, 1000) then return "Zu viele Bumps" end
   for _, b in ipairs(doc.bumps or {}) do
     if not pool_no(b.seq) then return "Ungültige Bump-Sequenz " .. tostring(b.seq) end
-    if b.cue ~= nil and (type(b.cue) ~= "number" or b.cue <= 0 or b.cue > M.MAX_POOL) then return "Ungültige Cue-Nummer" end
     if b.key ~= nil and not M.TRIGGER[b.key] then return "Unbekannter Trigger " .. tostring(b.key) end
     if not list_ok(b.ev, 20000) then return "Zu viele Events" end
     for _, e in ipairs(b.ev or {}) do
       if type(e) ~= "table" or not time_ok(e[1]) then return "Ungültige Event-Zeit" end
       if not M.TRIGGER[e[2]] then return "Unbekannter Trigger " .. tostring(e[2]) end
+      if e[3] ~= 0 and e[3] ~= 1 then return "Event ohne Press/Release" end
+      if not role_ok(e[4]) then return "Event ohne Rolle" end
+      if e[5] ~= nil and (type(e[5]) ~= "number" or e[5] <= 0 or e[5] > M.MAX_POOL) then return "Ungültige Cue-Nummer" end
     end
   end
   return nil
@@ -535,7 +678,7 @@ end
 
 -- "3h00m00:00", "58m00.00", "1m07.917", "-59m29:07", "12.5" → Sekunden.
 -- ":ff" sind Frames: MA meldet OffsetTCSlot so, die Bildrate der Show liest das Plugin aber nicht. Gerechnet wird mit
--- 25 fps. Der Fehler bleibt unter 0,2 s (30 fps, Frame 29) und damit unter SHIFT_MIN (time_shift).
+-- 25 fps. Der Fehler bleibt unter 0,2 s (30 fps, Frame 29) und damit unter PROTOCOL.SHIFT_MIN (time_shift).
 local function parse_ma_time(s)
   s = tostring(s or ""):gsub("%s", "")
   local sign = 1
@@ -578,13 +721,14 @@ local function track_xml(name, target)
   end)
 end
 
--- events: { {t=, trigger=, on=} }
+-- events: { {t=, trigger=, on=} }; trigger = Name in Reaper oder ein Token aus MA (PROTOCOL.ma_token)
 local function subtrack_xml(events)
   return xml_doc(function(add)
     add('  <CmdSubTrack>')
     for _, e in ipairs(events) do
-      add(string.format('    <CmdEvent Name="%s" Time="%s">', esc(e.trigger), ma_time(e.t)))
-      add('      <RealtimeCmd ' .. string.format(RT_ATTRS, e.on and "On" or "Off", esc(e.trigger)) .. '/>')
+      local token = esc(PROTOCOL.ma_token(e.trigger))
+      add(string.format('    <CmdEvent Name="%s" Time="%s">', token, ma_time(e.t)))
+      add('      <RealtimeCmd ' .. string.format(RT_ATTRS, e.on and "On" or "Off", token) .. '/>')
       add('    </CmdEvent>')
     end
     add('  </CmdSubTrack>')
@@ -739,8 +883,31 @@ end
 
 local function owner_of(obj) return owner_in(get_prop(obj, "Note")) end
 
--- Eigener Text des Users: die Notiz ohne Besitz-Notiz
-local function user_text(note) return (note:gsub("\n?" .. OWNER_PAT, ""):gsub("^%s+", "")) end
+-- Am Bump-Track steht nach der Besitz-Notiz "[ReaperSync-Act:<Rolle>=<Action>;...]": die zuletzt geschriebene
+-- Action je Rolle (PROTOCOL: Bump-Actions). Rollen und Actions enthalten weder ; = noch ].
+local ACT_PAT = "%[ReaperSync%-Act:([^%]]*)%]"
+
+local function acts_in(note)
+  local body = type(note) == "string" and note:match(ACT_PAT)
+  if not body then return nil end
+  local acts = {}
+  for role, a in body:gmatch("([^;=]+)=([^;]*)") do acts[role] = a end
+  return acts
+end
+
+local function acts_mark(acts)
+  if not acts then return nil end
+  local roles = {}
+  for r in pairs(acts) do roles[#roles + 1] = r end
+  table.sort(roles)
+  for i, r in ipairs(roles) do roles[i] = r .. "=" .. acts[r] end
+  return "[ReaperSync-Act:" .. table.concat(roles, ";") .. "]"
+end
+
+-- Eigener Text des Users: die Notiz ohne Besitz- und Actions-Notiz
+local function user_text(note)
+  return (note:gsub("\n?" .. OWNER_PAT, ""):gsub("\n?" .. ACT_PAT, ""):gsub("^%s+", ""))
+end
 
 local function owner_mark(project, name, tag)
   local fields = { owner_text(project.id), owner_text(project.name), owner_text(name) }
@@ -748,21 +915,24 @@ local function owner_mark(project, name, tag)
   return "[ReaperSync:" .. table.concat(fields, "|") .. "]"
 end
 
--- Schreibt den Besitz; der eigene Text des Users bleibt davor stehen. Geprüft wird die Bedeutung: derselbe Besitz
--- (owner_in) und derselbe eigene Text. Gibt true zurück, wenn sich Projekt oder Projektname geändert haben.
-local function claim(obj, project, name, tag, rep)
+-- Schreibt den Besitz; der eigene Text des Users bleibt davor stehen. acts: Actions je Rolle (nur Bump-Tracks),
+-- nil = keine. Geprüft wird die Bedeutung: derselbe Besitz (owner_in), dieselben Actions und derselbe eigene Text.
+-- Gibt true zurück, wenn sich Projekt oder Projektname geändert haben.
+local function claim(obj, project, name, tag, rep, acts)
   local before = owner_of(obj)
   local note = get_prop(obj, "Note")
   local user = user_text(LEGACY.track_note(type(note) == "string" and note or ""))
   local mark = owner_mark(project, name, tag)
+  local act = acts_mark(acts)
   local want = owner_in(mark)
   local function means(got)
     local o = owner_in(got)
     if not (o and same_text(user_text(got), user)) then return false end
     for _, k in ipairs(OWNER_FIELDS) do if not same_text(o[k], want[k]) then return false end end
-    return true
+    return acts_mark(acts_in(got)) == act
   end
-  set_note(obj, user ~= "" and (user .. "\n" .. mark) or mark, means, string.format("%s %s", class_of(obj), tostring(obj.no or obj.name)), rep)
+  local text = mark .. (act and ("\n" .. act) or "")
+  set_note(obj, user ~= "" and (user .. "\n" .. text) or text, means, string.format("%s %s", class_of(obj), tostring(obj.no or obj.name)), rep)
   return not before or before.id ~= project.id or before.project ~= owner_text(project.name)
 end
 
@@ -1266,7 +1436,7 @@ local function new_track(ctx, seq)
   return track
 end
 
-local function ensure_track(ctx, seq, old_seq_name)
+local function ensure_track(ctx, seq, old_seq_name, acts)
   local track = ctx.by_target[seq:Addr()]
   local created = track == nil
   if created then
@@ -1277,7 +1447,7 @@ local function ensure_track(ctx, seq, old_seq_name)
     ctx.filled = ctx.filled + 1
   end
   local managed = manage_name(track, seq.name, created, old_seq_name, ctx.rep)
-  claim(track, ctx.doc.project, managed, nil, ctx.rep)
+  claim(track, ctx.doc.project, managed, nil, ctx.rep, acts)
   ctx.touched[track:Addr()] = true
   return track
 end
@@ -1453,13 +1623,10 @@ local function prepare_timecode(tcd, project, force_names, rep)
   return tc
 end
 
--- Kleinere Abweichungen des Offsets sind Rundung (Frames, parse_ma_time), kein Versatz
-local SHIFT_MIN = 0.5
-
--- Der Offset des Timecodes gilt; Reaper-Zeiten werden bei Abweichung verschoben
+-- Der Offset des Timecodes gilt; Reaper-Zeiten werden bei Abweichung verschoben (PROTOCOL.tc_shift)
 local function time_shift(tc, tcd, rep)
-  local shift = (tcd.offset or 0) - parse_ma_time(get_prop(tc, "OffsetTCSlot"))
-  if math.abs(shift) < SHIFT_MIN then return 0 end
+  local shift = PROTOCOL.tc_shift(tcd.offset, parse_ma_time(get_prop(tc, "OffsetTCSlot")))
+  if shift == 0 then return 0 end
   rep.warn(string.format("Offset TC Slot weicht von Reaper ab, Events um %s verschoben", ma_time(math.abs(shift))))
   return shift
 end
@@ -1470,7 +1637,7 @@ local function id_set(list)
   return set
 end
 
--- Main-Sequenz: Cues, Track-Job und was Reaper davon erfährt ({times, unfollowed, deleted, drifted})
+-- Main-Sequenz: Cues, Track-Job und was Reaper davon erfährt ({unfollowed, deleted, drifted})
 local function plan_main(mn, ctx)
   local doc = ctx.doc
   local seq, created = get_sequence(mn.seq, ctx.rep)
@@ -1481,26 +1648,112 @@ local function plan_main(mn, ctx)
   local events = {}
   for i, m in ipairs(markers) do events[i] = { t = ctx.at(m.t), trigger = mn.trigger, on = true, dest = r.cues[i] } end
   local job = { track = ensure_track(ctx, seq, old), events = events, label = seq.name }
-  return job, { times = { seq = seq.no, cues = cue_facts(seq) }, unfollowed = next(r.unfollowed) and r.unfollowed or nil,
-    deleted = r.deleted, drifted = r.drifted }
+  return job, { unfollowed = next(r.unfollowed) and r.unfollowed or nil, deleted = r.deleted, drifted = r.drifted }
 end
 
+---------------------------------------------------------------------------
+-- Bump-Actions (PROTOCOL: Bump-Actions). Gemessen in onPC 2.5.1.1: Get("Token") liefert eine Zahl,
+-- Get("Token", Enums.Roles.Display) den Namen. Status ist "On"/"Off" bei Tokens mit Status (Temp, Flash, Swap,
+-- Black), sonst nil. CueDestination ist der Ziel-Cue. Ändert man in MA den Token, folgt der Name des Events, und
+-- Status passt sich an (aus "Temp(Release)" wird mit Token Go+ ein Go+ ohne Status).
+---------------------------------------------------------------------------
+
+local function token_name(e)
+  local ok, v = pcall(function() return e:Get("Token", Enums.Roles.Display) end)
+  return ok and v ~= nil and tostring(v) or ""
+end
+
+-- Ziel-Cue zählt nur bei Triggern mit Cue und bei Tokens, die Reaper nicht kennt
+local function event_action(e)
+  local token = PROTOCOL.token_of_ma(token_name(e))
+  local t = PROTOCOL.TRIGGER[token]
+  local cue
+  if not t or t.cue then
+    local dest = get_prop(e, "CueDestination")
+    if dest and type(dest) ~= "string" then cue = cue_no(dest) end
+  end
+  return PROTOCOL.action(token, get_prop(e, "Status") ~= "Off", cue)
+end
+
+-- {b = zuletzt geschriebene Actions | nil, ev = {[Action] = {ms im Timecode, ...}}}. Ein Event ohne Token (z. B. "Swop"
+-- aus Plugin-Versionen vor 4.10.0, MA setzt ihn nicht) fehlt: es gibt nichts zu schützen.
+local function bump_report(track)
+  local ev = {}
+  for _, e in ipairs(cmd_events(track)) do
+    local a = event_action(e)
+    if a ~= "" then
+      local list = ev[a] or {}
+      list[#list + 1] = milli(tonumber(e.time) or parse_ma_time(e.time))
+      ev[a] = list
+    end
+  end
+  return { b = acts_in(get_prop(track, "Note")), ev = ev }
+end
+
+local function find_cue(seq, no)
+  for _, c in ipairs(children_of(seq, "Cue")) do
+    if cue_no(c) and milli(cue_no(c)) == milli(no) then return c end
+  end
+  return nil
+end
+
+-- Ein Bump: die Events aus Reaper. Eine in MA geänderte Action (PROTOCOL.action_state "drift") bleibt stehen, außer
+-- ctx.force_bumps[Rolle]: Events mit Gegenstück in MA behalten dessen Action, neue bekommen die häufigste geänderte.
+-- In die Track-Notiz kommt je Rolle die zuletzt aus Reaper geschriebene Action; bei "drift" bleibt die alte.
 local function plan_bump(b, ctx)
   local seq, created = get_sequence(b.seq, ctx.rep)
   if not seq then return nil end
   local old = claim_object(seq, b.name, LEGACY.bump_name(b), ctx.tag, ctx.doc.project, ctx.doc.force_names or created, ctx.rep)
-  local goto_cue
-  if b.cue then
-    for _, c in ipairs(children_of(seq, "Cue")) do
-      if cue_no(c) and milli(cue_no(c)) == milli(b.cue) then goto_cue = c end
+  local ev = b.ev or {}
+  local before = ctx.by_target[seq:Addr()]
+  local facts = before and PROTOCOL.bump_facts(ev, bump_report(before), ctx.shift) or {}
+  local acts, drift = {}, {}
+  for _, e in ipairs(ev) do
+    local role, f = e[4], facts[e[4]]
+    if f and PROTOCOL.action_state(f, ctx.force_bumps[role]) == "drift" then
+      if not drift[role] then ctx.bumps_drifted = ctx.bumps_drifted + 1 end
+      drift[role], acts[role] = f, f.b
+    else
+      acts[role] = PROTOCOL.ev_action(e)
     end
-    if not goto_cue then ctx.rep.warn(string.format("Sequenz %d: Cue %s für Goto fehlt", seq.no, fmt_num(b.cue))) end
   end
-  local events = {}
-  for i, e in ipairs(b.ev or {}) do
-    events[i] = { t = ctx.at(e[1]), trigger = e[2], on = e[3] == 1, dest = PROTOCOL.TRIGGER[e[2]].cue and goto_cue or nil }
+  local events, cues, missing = {}, {}, {}
+  for i, e in ipairs(ev) do
+    local f = drift[e[4]]
+    local token, on, cue
+    if f then token, on, cue = PROTOCOL.parse_action(f.by[i] or f.ma) else token, on, cue = e[2], e[3] == 1, e[5] end
+    if token then
+      local dest
+      if cue then
+        dest = cues[cue] or find_cue(seq, cue)
+        cues[cue] = dest
+        if not dest and not missing[cue] then
+          missing[cue] = true
+          ctx.rep.warn(string.format("Sequenz %d: Cue %s für %s fehlt", seq.no, PROTOCOL.num_text(cue), token))
+        end
+      end
+      events[#events + 1] = { t = ctx.at(e[1]), trigger = token, on = on, dest = dest }
+    end
   end
-  return { track = ensure_track(ctx, seq, old), events = events, label = seq.name }
+  return { track = ensure_track(ctx, seq, old, acts), events = events, label = seq.name }
+end
+
+-- Stand für Reaper (Nachricht "times", Ergebnis eines Syncs): Cue-Zeiten der Main-Sequenz (PROTOCOL: TIMES) und die
+-- Actions der Bump-Tracks des Projekts im Timecode (PROTOCOL: Bump-Actions)
+local function facts_reply(seq_no, tc_no, project_id)
+  local dp = DataPool()
+  local seq = PROTOCOL.pool_no(seq_no) and dp.Sequences[seq_no] or nil
+  local r = { seq = seq_no, cues = seq and cue_facts(seq) or {} }
+  local tc = PROTOCOL.pool_no(tc_no) and dp.Timecodes[tc_no] or nil
+  if not (tc and type(project_id) == "string" and project_id ~= "") then return r end
+  r.tc, r.off, r.bumps = tc_no, parse_ma_time(get_prop(tc, "OffsetTCSlot")), {}
+  local _, ours = track_index(tc, { id = project_id })
+  for _, t in ipairs(ours) do
+    local target = get_prop(t, "Target")
+    local ok, no = pcall(function() return target.no end)
+    if ok and PROTOCOL.pool_no(no) and no ~= seq_no then r.bumps[tostring(no)] = bump_report(t) end
+  end
+  return r
 end
 
 ---------------------------------------------------------------------------
@@ -1509,10 +1762,8 @@ end
 -- oder liefert den Executor; Page:Children() liefert nur vorhandene Executors (no = Nummer). Object, Key, Width und
 -- Height lassen sich lesen und mit Set setzen. Assign über einen belegten Executor ersetzt das Objekt und behält
 -- die Taste. "Delete Page P.N /NC" löst den Executor, die Sequenz bleibt. Height 2 auf 2xx belegt 3xx mit (nach
--- oben), auch wenn dort schon etwas liegt: das prüft das Plugin selbst. Die Tastenfunktion "Swop" kennt MA nicht.
+-- oben), auch wenn dort schon etwas liegt: das prüft das Plugin selbst. Tastenfunktionen: PROTOCOL.ma_token.
 ---------------------------------------------------------------------------
-
-local KEY_FUNCTION = { Swop = "Swap" }
 
 local function same_value(a, b) return tostring(a) == tostring(b) or (tonumber(a) ~= nil and tonumber(a) == tonumber(b)) end
 
@@ -1640,7 +1891,7 @@ local function assign_executors(doc, earlier, rep)
   for _, pb in ipairs(plan.bumps) do
     local s = seqs[pb.bump.seq]
     if s then
-      local key = pb.bump.key and (KEY_FUNCTION[pb.bump.key] or pb.bump.key)
+      local key = pb.bump.key and PROTOCOL.ma_token(pb.bump.key)
       if not pb.no then
         rep.warn(string.format('Kein Executor mehr frei in der Reihe 1xx - Bump "%s" nicht zugewiesen', tostring(s.name)))
         done.skipped = done.skipped + 1
@@ -1708,8 +1959,9 @@ local function apply(doc)
   local by_target, ours = track_index(tc, doc.project)
   -- Stand für Sequenzen und Tracks: at = Zeit aus Reaper → Zeit im Timecode, by_target = Track je Sequenz-Adresse,
   -- touched = befüllte Tracks, filled/added = Zahl vorhandener/neuer Tracks, group = TrackGroup für neue (new_track)
-  local ctx = { doc = doc, rep = rep, tc = tc, tag = PROTOCOL.ma_name(doc.tag), at = function(t) return math.max(0, t + shift) end,
-    by_target = by_target, touched = {}, filled = 0, added = 0, group = nil }
+  local ctx = { doc = doc, rep = rep, tc = tc, tag = PROTOCOL.ma_name(doc.tag), shift = shift,
+    at = function(t) return math.max(0, t + shift) end, by_target = by_target, touched = {}, filled = 0, added = 0,
+    group = nil, force_bumps = id_set(doc.force_bumps), bumps_drifted = 0 }
 
   local jobs, main = {}, nil
   if doc.main then
@@ -1732,7 +1984,8 @@ local function apply(doc)
   end
 
   local result = { ok = true, warnings = rep.warnings, lists_changed = rep.lists_changed or nil }
-  if main then result.times, result.unfollowed = main.times, main.unfollowed end
+  result.times = facts_reply(doc.main and doc.main.seq, tcd.no, doc.project.id)
+  if main then result.unfollowed = main.unfollowed end
   local expected, written = 0, 0
   for _, j in ipairs(jobs) do expected, written = expected + #j.events, written + count_events(j.track) end
   if written ~= expected then
@@ -1745,6 +1998,10 @@ local function apply(doc)
   if main and #main.deleted > 0 then msg[#msg + 1] = "Follow-Cue gelöscht: " .. table.concat(main.deleted, ", ") end
   if main and main.drifted > 0 then
     msg[#msg + 1] = string.format("%d Cue%s in MA geändert, nicht überschrieben", main.drifted, main.drifted == 1 and "" or "s")
+  end
+  if ctx.bumps_drifted > 0 then
+    msg[#msg + 1] = string.format("%d Bump-Action%s in MA geändert, nicht überschrieben", ctx.bumps_drifted,
+      ctx.bumps_drifted == 1 and "" or "s")
   end
   if rep.tagged > 0 then msg[#msg + 1] = string.format('Tag "%s" an %d Sequenz%s', ctx.tag, rep.tagged, rep.tagged == 1 and "" or "en") end
   if tcd.slot or tcd.slot_offset then msg[#msg + 1] = string.format("%s, Offset %s", slot, offset) end
@@ -1812,11 +2069,11 @@ local function list_page(what, from)
   return { t = "list", what = what, from = from, items = items, next = (i <= #all) and (i - 1) or nil }
 end
 
--- Cue-Zeiten einer Main-Sequenz für die Anzeige in Reaper (nur lesen, cue_facts)
+-- Cue-Zeiten und Bump-Actions für die Anzeige in Reaper (nur lesen, facts_reply)
 local function times_reply(msg)
-  local no = math.tointeger(tonumber(msg.seq))
-  local seq = PROTOCOL.pool_no(no) and DataPool().Sequences[no] or nil
-  return { t = "times", id = msg.id, seq = no, cues = seq and cue_facts(seq) or {} }
+  local r = facts_reply(math.tointeger(tonumber(msg.seq)), math.tointeger(tonumber(msg.tc)), msg.pid)
+  r.t, r.id = "times", msg.id
+  return r
 end
 
 local function on_sync(msg, ip, port, peer)
@@ -2393,9 +2650,10 @@ local function Main(display, arg)
 end
 
 -- Test-Hook (tests/), in MA immer nil. Nur, was die Tests brauchen: apply (ein Sync ohne Netz), Main (so ruft MA das
--- Plugin auf) und local_interfaces (Interface-Liste der Dialoge).
+-- Plugin auf), local_interfaces (Interface-Liste der Dialoge) und times_reply (Antwort auf die Abfrage "times").
 if REAPERSYNC_TEST then
   REAPERSYNC_TEST.apply, REAPERSYNC_TEST.Main, REAPERSYNC_TEST.local_interfaces = apply, Main, local_interfaces
+  REAPERSYNC_TEST.times_reply = times_reply
 end
 
 return Main

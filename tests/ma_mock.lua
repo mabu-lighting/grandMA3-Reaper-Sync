@@ -13,6 +13,20 @@ local MA = {}
 local uid = 0
 local function wrote(op, o, text) MA.log[#MA.log + 1] = { op = op, obj = o, text = text } end
 
+-- Tokens im Timecode, gemessen in onPC 2.5.1.1: Get("Token") liefert die Nummer, mit Enums.Roles.Display den Namen.
+-- Status ("On"/"Off") gibt es nur bei Tokens mit Status; der Name des Events folgt dem Token ("Temp(Release)" bei
+-- Status Off). Einen unbekannten Token ("Swop") setzt MA nicht.
+MA.TOKENS = { Flash = 1, Black = 2, ["Go+"] = 3, ["Go-"] = 4, On = 7, Off = 8, Learn = 9, Temp = 13, Toggle = 14,
+  Top = 15, Goto = 16, Load = 17, Pause = 18, Swap = 25, Kill = 29 }
+MA.STATUS_TOKENS = { Flash = true, Black = true, Temp = true, Swap = true }
+local function set_token(e, name, status)
+  if not MA.TOKENS[name] then return end
+  e.props.Token = name
+  e.props.Status = MA.STATUS_TOKENS[name] and (status or "On") or nil
+  e.name = name .. (e.props.Status == "Off" and "(Release)" or "")
+end
+MA.set_token = set_token
+
 local function obj(class, name, parent)
   uid = uid + 1
   local o = { class = class, name = name, kids = {}, parent = parent, props = {}, uid = uid }
@@ -28,10 +42,21 @@ local function obj(class, name, parent)
     wrote("Delete", self, tostring(i))
     if self.class ~= "Track" then table.remove(self.kids, i) end -- wie MA: TimeRange nicht löschbar
   end
-  function o:Get(k) return self.props[k] end
+  function o:Get(k, role)
+    if self.class == "CmdEvent" and k == "Token" then
+      local name = self.props.Token
+      if role == Enums.Roles.Display then return name or "" end
+      return name and MA.TOKENS[name] or 0
+    end
+    return self.props[k]
+  end
   function o:Set(k, v)
     wrote("Set", self, k)
     if k == "Name" then self.name = v
+    elseif self.class == "CmdEvent" and k == "Token" then set_token(self, v)
+    elseif self.class == "CmdEvent" and k == "Status" then
+      if MA.STATUS_TOKENS[self.props.Token] then set_token(self, self.props.Token, v) end
+    elseif self.class == "CmdEvent" and k == "Note" then -- wie MA (onPC 2.5.1.1): die Note eines Events bleibt leer
     elseif k == "No" then
       local n = math.floor(tonumber(v) * 1000 + 0.5)
       -- wie MA: angehängter Cue darf nicht kleiner als der Vorgänger werden
@@ -92,7 +117,7 @@ local function obj(class, name, parent)
             target = self
             -- wie MA (Konsole, Plugin 4.3.2): Import ersetzt den Timecode, fehlende Attribute bekommen MA-Grundwerte
             if tag == "Timecode" then self.props = { AutoStop = "Yes", SwitchOff = "Playbacks Off" } end
-          elseif tag == "RealtimeCmd" then stack[#stack].props.Status = at.Status
+          elseif tag == "RealtimeCmd" then set_token(stack[#stack], at.ExecToken, at.Status)
           else
             target = obj(tag, at.Name or tag, stack[#stack])
             table.insert(stack[#stack].kids, target)
@@ -161,10 +186,12 @@ _G.Printf, _G.ErrPrintf = function() end, function() end
 _G.GetPath = function() return tmp end
 _G.GetPathSeparator = function() return "/" end
 _G.Version = function() return "2.5.1.0" end
+_G.Enums = { Roles = { Default = 0, Display = 1 } }
 -- wie MA: ein lebendes Objekt ist gültig (das Plugin prüft damit sein eigenes Plugin-Objekt und sein Fenster)
 _G.IsObjectValid = function(o) return type(o) == "table" end
 _G.DataPool = function() return { Sequences = MA.pool, Timecodes = MA.tcs, Macros = MA.macropool, Pages = MA.pages } end
-MA.KEYS = { Top = true, ["Go+"] = true, Goto = true, Temp = true, Flash = true, Swap = true, On = true, Off = true, Toggle = true }
+MA.KEYS = { Top = true, ["Go+"] = true, ["Go-"] = true, Goto = true, Temp = true, Flash = true, Swap = true, Black = true,
+  On = true, Off = true, Toggle = true, Pause = true, Kill = true }
 
 -- Executors wie in onPC 2.5.1.1 gemessen: Page:Children() nur vorhandene, no = Executor-Nummer, Name = Objektname
 function MA.exec(page_no, no) for _, e in ipairs(MA.pages[page_no] and MA.pages[page_no].kids or {}) do if e.no == no then return e end end end

@@ -4,12 +4,17 @@ Timecode-Workflow zwischen Reaper und grandMA3:
 
 - **Main-Sequenz aus Markern:** Jeder Reaper-Marker wird ein Cue (Name = Marker-Name). Im Timecode setzt ein
   Main-Track pro Marker ein Go+ (oder Goto) mit fester Cue-Destination.
-- **Bumps aus MIDI:** Jede Notennummer gehört zu einer Sequenz mit einem festen Trigger:
+- **Bumps aus MIDI:** Jede Notennummer gehört zu einer Sequenz. Am Note-Start drückt das Tool die *Press*-Action, am
+  Note-Ende folgt die *Unpress*-Action:
 
-  | Trigger | Note-Start | Note-Ende |
+  | | Note-Start (Press) | Note-Ende (Unpress, Standard) |
   |---|---|---|
-  | Top, Go+, Goto (mit Ziel-Cue), On, Off, Toggle | Press | – |
-  | Temp, Flash, Swop | Press | Release |
+  | Top, Go+, Go-, Goto (mit Ziel-Cue), On, Off, Toggle, Pause, Kill | Press | – |
+  | Temp, Flash, Swop, Black | Press | Loslassen (Release) |
+
+  Die Unpress-Action lässt sich frei wählen: *–* (nichts), *Loslassen* oder ein anderer Trigger, z. B. Press *Top* und
+  Unpress *Go+*, oder Press *Goto* Cue 1 und Unpress *Goto* Cue 2. Ändert jemand die Action eines Events in MA, zeigt
+  das Tool die Abweichung: *Übernehmen* oder *In MA* schreiben, auch für alle auf einmal.
 
 - **Eigene Verbindung:** Reaper und MA sprechen über einen eigenen UDP-Socket (JSON), nicht über OSC.
   MA bestätigt jeden Sync, fehlende Pakete werden nachgefordert, und Reaper bekommt die Sequenz- und Timecode-Namen
@@ -143,8 +148,18 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    zu niedrig, klappt REAPER die Lanes zusammen: das Lineal dann höher ziehen. Schalter aus: Lane leer und versteckt.
    Hinweise: Die Fahnen sind echte Regionen im Projekt. Sie bekommen Regionsnummern und erscheinen im Region/Marker
    Manager; beim Rendern mit *All project regions* würden sie mitgerendert. Braucht REAPER mit Ruler-Lanes (7.79 geprüft).
-4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer) und den Trigger setzen. Bei Goto zusätzlich
-   die Ziel-Cue-Nummer. Noten ohne Sequenz oder Trigger werden ignoriert.
+4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer), dann **Press** (Note-Start) und
+   **Unpress** (Note-Ende). Bei Goto steht daneben die Ziel-Cue-Nummer, für Press und Unpress getrennt. Unpress ohne
+   eigene Wahl: *Loslassen* bei Temp, Flash, Swop und Black, sonst *–*. Noten ohne Sequenz oder Press werden ignoriert.
+   **Änderung in MA:** Das Tool fragt MA alle 2 s nach den Events der Bump-Tracks. Hat jemand im Timecode die Action
+   von Events geändert (z. B. aus „Temp(Release)“ ein Go+ gemacht), steht die Action aus MA orange unter der Auswahl
+   („MA Go+“), und der Sync überschreibt sie nicht. **Übernehmen** schreibt sie in den Bump, **In MA** schreibt die
+   Action aus Reaper in den Timecode. Ist nur ein Teil der Events geändert, steht die Zahl dabei („MA Go+ (3 von 12)“);
+   *Übernehmen* gilt dann für alle Noten. Unter der Statuszeile stehen **Alle übernehmen** und **Alle aus Reaper
+   schreiben**: Sie gelten für alle Bumps und für alle Cues mit geändertem Fade/Delay zugleich.
+   Grenzen: Das Tool erkennt geänderte Actions von Events, die es selbst geschrieben hat, über deren Zeit. In MA neu
+   angelegte oder gelöschte Events erkennt es nicht; der nächste Sync schreibt die Events aus Reaper. Eine Action, die
+   Reaper nicht kennt (z. B. Learn), steht als Abweichung da, lässt sich aber nicht übernehmen.
 5. **Sync** klicken oder **Live** einschalten. Die Statuszeile darunter zeigt, ob MA aktuell ist; die volle Meldung des
    letzten Syncs erscheint beim Darüberfahren.
 
@@ -223,8 +238,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 **Executors** (nur mit *Page* im Tab Timecode, bei *Sync + Executors* oder mit *Bei jedem Sync zuweisen*)
 - Die Main-Sequenz liegt auf Executor 201 der Page, zwei hoch (belegt auch 301). Die Bumps liegen ab 101 nebeneinander,
   in der Reihenfolge ihrer Sequenznummern. Wing 2 beginnt bei 216/116, Wing 3 bei 231/131 usw. (15 Spalten je Wing).
-- Die Taste jedes Bumps bekommt seinen Trigger aus Reaper (Temp, Top, Flash, On, Off, Toggle, Go+, Goto; Swop heißt in
-  MA *Swap*). Gibt es die Page noch nicht, legt das Plugin sie an.
+- Die Taste jedes Bumps bekommt seine Press-Action aus Reaper (Temp, Top, Flash, On, Off, Toggle, Go+, Go-, Goto, Black,
+  Pause, Kill; Swop heißt in MA *Swap*). Gibt es die Page noch nicht, legt das Plugin sie an.
 - Die Page bekommt den Projektnamen, wenn darauf nur Sequenzen dieses Projekts liegen und sie noch den Namen von MA trägt
   („Page 23“). Einen Namen von Hand ändert nur *Alle Namen neu setzen*. Eine Page mit fremden Executors behält ihren Namen.
 - Belegt ein fremdes Objekt einen Platz (auch durch einen breiten oder hohen Executor daneben), bleibt es unverändert.
@@ -273,22 +288,29 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   - Wert in MA ≠ Notiz (in MA geändert, auch wenn Reaper ebenfalls geändert hat): bleibt stehen, Reaper zeigt die
     Abweichung. *In Cue* sendet den Sync mit `force_times` und schreibt trotzdem.
   Die Sync-Meldung zählt solche Cues („1 Cue in MA geändert, nicht überschrieben“).
+- **Bump-Actions:** Jedes Event hat eine Rolle: Press oder Unpress einer Note („60p“, „60u“). MA kann am Event nichts
+  speichern (gemessen: die Note eines CmdEvents bleibt leer, der Name folgt dem Token). Darum ordnet
+  `protocol.match_events` die Events in MA über ihre Zeit (±2 ms) den Events aus Reaper zu. Die Track-Notiz merkt sich
+  die zuletzt geschriebene Action je Rolle: `[ReaperSync-Act:60p=Temp;60u=Temp~]` (`~` = Release, „Goto 2“ mit
+  Ziel-Cue). Dann gilt dieselbe Regel wie bei den Cue-Zeiten (`protocol.action_state`); ein Track ohne diese Notiz
+  (vor 4.10.0) zählt jede Abweichung als Änderung in MA. Bei einer Änderung in MA behält jedes Event mit Gegenstück
+  seine Action aus MA, neue Events bekommen die häufigste geänderte. *In MA* sendet `force_bumps`.
 - Marker, deren Name mit `#` beginnt, werden ignoriert (abschaltbar).
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (863 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
+- Unit-Tests: `lua tests/run.lua` (968 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
   allein). Ein Test soll bei einer Regression scheitern und nur dann: geprüft werden Fakten (Werte in MA, Zahl der
   Schreibvorgänge, Nummern und IDs in Hinweisen), nicht Sätze oder interne Notizen.
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Ziele aus der
-    Song-Nummer, Sync-Dokument (besteht die Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
+    Song-Nummer, Press und Unpress je Note (Rollen, Ziel-Cues, Reihenfolge bei gleicher Zeit), Sync-Dokument (besteht die Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
   - `artnet_test`: Art-Net-Paket, Stream ID, Ziel-IP, Timecode-Rechnung (`tc.lua`): 24/25/30 fps, 29,97 Drop-Frame,
     gebrochene Bildraten aus Reaper; Sender (Fehler verschwindet beim Ausschalten und bei neuem Ziel; ohne LuaSocket
     nur Anzeige, den Hinweis gibt `net.offline`)
   - `field_test`: Eingabefelder gelten erst beim Verlassen (halb getippte Zahl kommt nie an), abgelehnte Eingabe
     verschwindet, Eingabe über einen Projektwechsel hinweg gilt nicht
   - `protocol_test`: SHA-256/HMAC-Prüfvektoren, Schlüssel, Wiederholungsschutz, Teilen und Zusammensetzen, Plugin-Kopie,
-    Regel „wer hat die Cue-Zeit geändert“, die eine Liste abgelehnter Sync-Dokumente, Namen wie MA (UTF-8 nie halb)
+    Regel „wer hat die Cue-Zeit geändert“, Bump-Actions (Text, Zuordnung über die Zeit, gemischt, ohne Notiz), die eine Liste abgelehnter Sync-Dokumente, Namen wie MA (UTF-8 nie halb)
   - `plugin_test`: Plugin gegen nachgebaute MA-API (`tests/ma_mock.lua`, mit Schreib-Log und Liste unbekannter
     Befehle); je Abschnitt ein frisch geladenes Plugin, danach kein Befehl, den MA nicht kennt. Cues, Tracks, Namen und
     Tags (Wiederholung schreibt nichts), TC-Slot, Besitz (gelesen aus der list-Antwort wie in Reaper; Konflikt ohne
@@ -296,14 +318,15 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
     Dialog und Show-Variablen, Macros, Transport, leer gebliebene Tracks, abgelehntes Cue-Ziel, Follow-Cue löschen,
     Cue-Zeiten: Reaper ändert, MA ändert, beide ändern, überschreiben, übernehmen, alte Notiz, MA setzt nicht;
     Notizen nach Bedeutung geprüft (anderer Leerraum in MA ist kein Fehler, verlorener eigener Text schon); eigener
-    Text ab der zweiten Zeile der Cue-Notiz bleibt und zählt nicht als Fade/Delay
+    Text ab der zweiten Zeile der Cue-Notiz bleibt und zählt nicht als Fade/Delay; Bump-Actions: Goto mit zwei Ziel-Cues,
+    Änderung in MA erkannt und geschützt, verschobene und neue Noten, gemischt, force_bumps, Track ohne Notiz, Swop/Swap
   - `net_test`: Reaper-Netzwerkmodul gegen den laufenden Plugin-Server, mit und ohne Schlüssel (gefälschte Pakete und
     Pakete einer alten Sitzung schreiben nichts), 300 Marker, Listen, falsche Version, Sendefehler, Abfrage der
-    Cue-Zeiten (alle 2 s, nicht während eines Syncs, veraltete Antwort verworfen), Ersatz ohne LuaSocket
+    Cue-Zeiten und Bump-Actions (alle 2 s, nicht während eines Syncs, veraltete Antwort verworfen), Ersatz ohne LuaSocket
   - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs, je Abschnitt ein neuer Song: Tab-Wechsel, Live, Kopie,
     Altprojekt, unlesbare Einstellungen (nicht überschrieben bis „Neu einrichten“), altes Projekt laden und speichern
     (Bump-Schlüssel als Text), Konflikt, Nachfrage zum Follow-Cue, Abweichung in MA, Übernehmen, In Cue, Tabelle,
-    Executors nur mit Button, Ziele aus der Song-Nummer; Vertrag mit `net.lua` (`net.new` und `net.offline` bieten, was songs.lua laut Quelltext
+    Executors nur mit Button, Ziele aus der Song-Nummer, Bump-Actions (Abweichung, Übernehmen einzeln und alle, In MA); Vertrag mit `net.lua` (`net.new` und `net.offline` bieten, was songs.lua laut Quelltext
     nutzt; Rückrufe kommen an)
   - `flags_test`: Fade-Fahnen gegen nachgebaute Lane- und Regionen-API: Plan aus Markern, eigene Lane, nur Abweichungen
     ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER
@@ -316,7 +339,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   bleibt: Die Schrift hat verschieden breite Ziffern („11“ 12 px, „00“ 16 px), darum steht die Zeit in festen Zellen.
   Prüft auch die Fade-Fahnen im echten REAPER: sechs Fahnen an den erwarteten Stellen (120 BPM 4/4), fünf Marker
   unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt. Executors aus der echten Analyse
-  (Page, Wing, Taste je Bump); Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt).
+  (Page, Wing, Taste je Bump); Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt); Bumps mit Press
+  Goto 1 / Unpress Goto 2, Abweichung in MA im Tab Bumps, *Alle übernehmen*.
 - REAPER 7.79 (isolierte Instanz) mit dem echten Script als Aktion: `Scripts/__startup.lua` läuft beim Start; der Abschnitt
   startet das Script bei `window_open` = 1 (UDP-Sockets offen), bei 0 nicht; ein Fehler weiter unten in der Datei stört
   ihn nicht. Nach regulärem Beenden steht `window_open` = 1 in `reaper-extstate.ini`. `ReverseNamedCommandLookup`
@@ -350,6 +374,13 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   `force_times` schreibt; übernommener Wert ohne Befehl; Executors nur mit `exec`. Gemessen: `Set Sequence 950 Cue 1
   Property "CueFade" 0.7 "CueDelay" 0.3` setzt nur das Fade; zwei vollständige Befehle mit „;“ in einem `Cmd` setzen
   beide. Das Plugin sendet ab 4.6.0 ein `Cmd` je Zeit (vorher fehlte das Delay, wenn Fade und Delay zugleich neu waren).
+- onPC 2.5.1.1 (Test-Show ReaperSyncOwnerTest, Timecode 97) Bump-Events gemessen: `Get("Token")` liefert eine Zahl,
+  `Get("Token", Enums.Roles.Display)` den Namen; `Status` ist On/Off nur bei Flash, Black, Temp und Swap; mit Token Go+
+  wird aus „Temp(Release)“ ein Go+ ohne Status, der Name folgt; `CueDestination` liefert den Cue; die Note eines
+  CmdEvents lässt sich nicht setzen; „Swop“ setzt MA nicht. Danach das echte Plugin 4.10.0 (apply): Press Goto Cue 1 und
+  Unpress Goto Cue 2; Token in MA auf Top/Go+ geändert: Abfrage meldet „drift“, Sync überschreibt nicht, verschobene
+  Noten behalten Top/Go+; `force_bumps` schreibt; Änderung in Reaper wird geschrieben; Tasten Swap, Go-, Black, Pause,
+  Kill gesetzt.
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt
@@ -432,25 +463,26 @@ Unvollständige Nachrichten verwirft er nach 20 s.
 | MA → Reaper | `{"t":"list","what":…,"items":[[nr,name,projekt-id,projekt],…],"next":n}` (`next` fehlt auf der letzten Seite) |
 | Reaper → MA | `{"t":"sync","id":…,"doc":{…}}` (Sync-Dokument unten) |
 | MA → Reaper | `{"t":"missing","id":…,"parts":[…]}` oder `{"t":"result","id":…,"ok":…,"msg":…,"times":{…},"warnings":[…],"lists_changed":true}` |
-| Reaper → MA | `{"t":"times","id":…,"seq":39}` alle 2 s (nur lesen) |
-| MA → Reaper | `{"t":"times","id":…,"seq":39,"cues":{"<Marker-ID>":{"n":"4","fn":"4.1","f":{"i":2,"o":"CueTiming"},"d":{"i":0,"o":"CueTiming"},"b":{"f":2,"d":0}}}}` (`b` = Werte aus der Cue-Notiz); dasselbe steht im Ergebnis eines Syncs unter `times` |
+| Reaper → MA | `{"t":"times","id":…,"seq":39,"tc":2,"pid":"{GUID}"}` alle 2 s (nur lesen) |
+| MA → Reaper | `{"t":"times","id":…,"seq":39,"cues":{"<Marker-ID>":{"n":"4","fn":"4.1","f":{"i":2,"o":"CueTiming"},"d":{"i":0,"o":"CueTiming"},"b":{"f":2,"d":0}}}}` (`b` = Werte aus der Cue-Notiz), dazu `"tc":2,"off":10800,"bumps":{"25":{"b":{"60p":"Top","60u":"Go+"},"ev":{"Top":[67937],"Go+":[68200]}}}` (Events der eigenen Bump-Tracks in ms im Timecode, `b` = Track-Notiz); dasselbe steht im Ergebnis eines Syncs unter `times` |
 | MA → Reaper | `{"t":"transport","cmd":"playpause"|"forward"|"back"}` (aus den Reaper-Macros; Reaper nimmt nur Pakete vom MA-Port an) |
 
 Sync-Dokument:
 
 ```json
-{ "v": 6,
+{ "v": 7,
   "project": { "id": "{GUID}", "name": "Opening" }, "tag": "Opening",
   "tc":   { "no": 2, "name": "Opening", "offset": 10800, "duration": 262 },
   "main": { "seq": 39, "name": "Main - Opening", "trigger": "Go+",
             "markers": [ { "id": "{GUID}", "name": "TC Start", "t": 0.0 } ] },
-  "bumps": [ { "seq": 25, "ev": [ [67.937, "Top", 1] ] },
-             { "seq": 49, "ev": [ [203.342, "Temp", 1], [203.787, "Temp", 0] ] },
-             { "seq": 60, "cue": 3, "ev": [ [10.0, "Goto", 1] ] } ] }
+  "bumps": [ { "seq": 25, "ev": [ [67.937, "Top", 1, "60p"], [68.2, "Go+", 1, "60u"] ] },
+             { "seq": 49, "ev": [ [203.342, "Temp", 1, "62p"], [203.787, "Temp", 0, "62u"] ] },
+             { "seq": 60, "ev": [ [10.0, "Goto", 1, "64p", 1], [10.5, "Goto", 1, "64u", 2] ] } ] }
 ```
 
 Marker können `fade` und `delay` (Sekunden) tragen. Für einen Sync kommen dazu: `takeover`, `force_names`,
-`drop_follow` (Marker-IDs), `force_times` (Marker-IDs: Zeiten auch über eine Änderung in MA schreiben) und
+`drop_follow` (Marker-IDs), `force_times` (Marker-IDs: Zeiten auch über eine Änderung in MA schreiben),
+`force_bumps` (Rollen: Bump-Actions auch über eine Änderung in MA schreiben) und
 `exec` (`{"page":3,"wing":1}`, nur bei *Sync + Executors* oder *Bei jedem Sync zuweisen*).
 
 ## Dateien

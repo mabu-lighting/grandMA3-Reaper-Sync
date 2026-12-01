@@ -9,7 +9,7 @@
 --   info       {show, ma, plugin} aus dem letzten hello von MA, sonst nil
 --   problem    Text, warum keine Verbindung möglich ist (Schlüssel, Version, Senden, LuaSocket fehlt), sonst nil
 --   remedy     was dagegen hilft, wenn es nicht an der Verbindung liegt (nur offline), sonst nil
--- Rückrufe (zuweisen): on_result(res), on_times({seq, cues}), on_transport(cmd)
+-- Rückrufe (zuweisen): on_result(res), on_times({seq, cues, tc, off, bumps}), on_transport(cmd)
 -- offline(problem, remedy) liefert ein Objekt mit derselben Schnittstelle, das nie verbindet.
 
 local json = require("ma3ts.json")
@@ -19,7 +19,7 @@ local M = {}
 
 M.LIST_RETRY = 1.5
 M.LIST_REFRESH = 30 -- s: nach einem Sync die Listen spätestens dann neu laden, auch ohne gemeldete Änderung
-M.TIMES_EVERY = 2.0 -- s: Cue-Zeiten der Main-Sequenz abfragen (eine Änderung in MA meldet sonst niemand)
+M.TIMES_EVERY = 2.0 -- s: Cue-Zeiten und Bump-Actions abfragen (eine Änderung in MA meldet sonst niemand)
 
 -- LuaSocket suchen: lib/ neben dem Script (Installer), MA Tools MArkers, ReaPack "Mavriq Lua Sockets"
 function M.load_socket(script_dir, resource_path)
@@ -61,7 +61,7 @@ function M.new(socket, clock)
     list_state = {},        -- what → {from, asked, done}
     lists_at = -1,
     sync = nil,             -- laufender Sync: {id, parts, sent, tries}
-    times_seq = nil, times_req = nil, times_at = -1, -- Abfrage der Cue-Zeiten (watch_times)
+    times_q = nil, times_key = nil, times_req = nil, times_at = -1, -- Abfrage der Cue-Zeiten und Bump-Actions (watch_times)
     on_result = nil, on_transport = nil, on_times = nil,
     auth = protocol.session("", tostring(clock())),
     peer_sid = nil,
@@ -142,10 +142,13 @@ local function send_all(self)
   send_parts(self, all)
 end
 
--- Cue-Zeiten dieser Main-Sequenz alle TIMES_EVERY Sekunden abfragen (nil = keine). Antwort über
--- on_times({seq=, cues=}); während eines Syncs keine Abfrage, das Ergebnis des Syncs bringt die Zeiten mit.
-function M:watch_times(seq)
-  if seq ~= self.times_seq then self.times_seq, self.times_req, self.times_at = seq, nil, -1 end
+-- Alle TIMES_EVERY Sekunden abfragen: q = {seq = Main-Sequenz | nil, tc = Timecode | nil, pid = Projekt-ID | nil}
+-- (nil = nichts). Antwort über on_times({seq=, cues=, tc=, off=, bumps=}) (protocol.lua: TIMES, Bump-Actions);
+-- während eines Syncs keine Abfrage, das Ergebnis des Syncs bringt alles mit.
+function M:watch_times(q)
+  if q and not (q.seq or (q.tc and q.pid)) then q = nil end
+  local key = q and string.format("%s|%s|%s", tostring(q.seq), tostring(q.tc), tostring(q.pid)) or nil
+  if key ~= self.times_key then self.times_q, self.times_key, self.times_req, self.times_at = q, key, nil, -1 end
 end
 
 local function new_id() return string.format("%08x", math.random(0, 0x7fffffff)) end
@@ -198,7 +201,9 @@ function M:handle(msg, from_ip, from_port)
     finish_sync(self, msg)
   elseif t == "times" and self.times_req and msg.id == self.times_req then
     self.times_req = nil
-    if self.on_times then self.on_times({ seq = msg.seq, cues = msg.cues or {} }) end
+    if self.on_times then
+      self.on_times({ seq = msg.seq, cues = msg.cues or {}, tc = msg.tc, off = msg.off, bumps = msg.bumps })
+    end
   elseif t == "transport" then
     -- nur vom eingetragenen MA-Plugin (MA-IP und MA-Port)
     if from_ip == self.ip and from_port == self.port and self.on_transport then self.on_transport(msg.cmd) end
@@ -228,9 +233,10 @@ function M:poll()
     self:send({ t = "hello", v = protocol.VERSION })
   end
   if self.connected and now - self.last_rx > protocol.PEER_TIMEOUT then self.connected = false end
-  if self.connected and self.times_seq and not self.sync and now - self.times_at >= M.TIMES_EVERY then
+  local q = self.times_q
+  if self.connected and q and not self.sync and now - self.times_at >= M.TIMES_EVERY then
     self.times_at, self.times_req = now, new_id()
-    self:send({ t = "times", id = self.times_req, seq = self.times_seq })
+    self:send({ t = "times", id = self.times_req, seq = q.seq, tc = q.tc, pid = q.pid })
   end
   if self.connected then
     for _, list in ipairs(protocol.LISTS) do

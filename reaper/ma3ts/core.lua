@@ -22,6 +22,38 @@ local function round_ms(t) return math.floor(t * 1000 + 0.5) / 1000 end
 -- Bumps
 ---------------------------------------------------------------------------
 
+-- Unpress-Action (Note-Ende) eines Eintrags: OFF_RELEASE (die Taste des Press loslassen), OFF_NONE (nichts),
+-- ein Trigger ("Go+") oder das Loslassen eines anderen Triggers mit Release ("Temp~", nur aus MA übernommen).
+-- Ohne eigene Wahl (off = nil): Loslassen bei Triggern mit Release, sonst nichts. Was nicht geht, ist nichts.
+M.OFF_RELEASE, M.OFF_NONE = "release", "none"
+local function releasable(name) local t = protocol.TRIGGER[name]; return t ~= nil and t.release == true end
+function M.off_of(m)
+  local rel = releasable(m.trigger)
+  local off = m.off
+  if off == nil then return rel and M.OFF_RELEASE or M.OFF_NONE end
+  if off == M.OFF_RELEASE then return rel and off or M.OFF_NONE end
+  if off == M.OFF_NONE or protocol.TRIGGER[off] then return off end
+  local token, on = protocol.parse_action(off)
+  if on == false and releasable(token) then return token == m.trigger and M.OFF_RELEASE or off end
+  return M.OFF_NONE
+end
+
+-- Rollen der Events einer Note (protocol.lua, Bump-Actions)
+function M.press_role(pitch) return tostring(pitch) .. "p" end
+function M.unpress_role(pitch) return tostring(pitch) .. "u" end
+
+-- Actions eines Eintrags als protocol.action: press, unpress ("" = nichts)
+function M.bump_actions(m)
+  local press = protocol.TRIGGER[m.trigger]
+  local function cue_of(t, c) return protocol.TRIGGER[t].cue and (c or M.DEFAULT_CUE) or nil end
+  local p = protocol.action(m.trigger, true, cue_of(m.trigger, m.cue))
+  local off = M.off_of(m)
+  if off == M.OFF_NONE then return p, "" end
+  if off == M.OFF_RELEASE then return p, protocol.action(press.name, false) end
+  if not protocol.TRIGGER[off] then return p, off end -- Loslassen eines anderen Triggers
+  return p, protocol.action(off, true, cue_of(off, m.off_cue))
+end
+
 -- Eintrag einer Note, der gesendet wird: eingeschaltet, mit Sequenz und bekanntem Trigger
 function M.bump_active(m)
   return m ~= nil and m.enabled ~= false and type(m.seq) == "number" and m.seq >= 1 and protocol.TRIGGER[m.trigger] ~= nil
@@ -37,11 +69,14 @@ end
 
 --[[
  notes:   { {pitch=, start=, stop=}, ... }   Projektzeit in Sekunden
- mapping: [pitch] = { seq = n, trigger = "Top", cue = n?, enabled = bool, label = "Name"? }
+ mapping: [pitch] = { seq = n, trigger = "Top", cue = n?, off = off_of | nil, off_cue = n?, enabled = bool, label = "Name"? }
  opts:    { time0 = Sekunde, die im Timecode 0 ist }
 
- Rückgabe: bumps = { {seq=, cue=?, name=?, key=Trigger der ersten Note, events={ {t=, trigger=, on=bool}, ... }}, ... }
- (nach seq sortiert)
+ Je Note ein Press am Anfang und, je nach Unpress-Action (off_of), am Ende ein Release (Loslassen) oder ein
+ weiterer Trigger. Überlappende Noten mit Loslassen sind ein gehaltener Bereich mit einem Release am Ende; ein
+ Release direkt vor einem Press derselben Sequenz rückt um RELEASE_GAP nach vorn.
+ Rückgabe: bumps = { {seq=, name=?, key=Trigger der ersten Note, events={ {t=, trigger=, on=bool, role=, cue=?}, ... }}, ... }
+ (nach seq sortiert; Events nach Zeit, bei gleicher Zeit Note-Ende vor Note-Anfang)
 ]]
 function M.build_bumps(notes, mapping, opts)
   opts = opts or {}
@@ -51,26 +86,27 @@ function M.build_bumps(notes, mapping, opts)
   for _, n in ipairs(notes) do
     local m = mapping[n.pitch]
     if M.bump_active(m) then
-      local trig = protocol.TRIGGER[m.trigger]
       local s = per_seq[m.seq]
       if not s then
-        s = { items = {}, cue = nil, key = trig.name } -- key: Tastenfunktion des Executors (erste Note)
+        s = { items = {}, key = m.trigger } -- key: Tastenfunktion des Executors (erste Note)
         per_seq[m.seq] = s
         order[#order + 1] = m.seq
       end
-      if trig.cue then s.cue = m.cue or M.DEFAULT_CUE end
       if not s.name then
         local nm = protocol.clean(m.label)
         if nm ~= "" then s.name = nm end
       end
-      s.items[#s.items + 1] = {
-        trigger = trig.name, release = trig.release,
-        start = math.max(0, n.start - time0), stop = math.max(0, n.stop - time0),
-      }
+      local press, unpress = M.bump_actions(m)
+      s.items[#s.items + 1] = { press = press, unpress = unpress, release = select(2, protocol.parse_action(unpress)) == false,
+        pitch = n.pitch, start = math.max(0, n.start - time0), stop = math.max(0, n.stop - time0) }
     end
   end
   table.sort(order)
 
+  local function event(t, action, role, edge)
+    local token, on, cue = protocol.parse_action(action)
+    return { t = t, trigger = token, on = on, role = role, cue = cue, edge = edge }
+  end
   local bumps = {}
   for _, seq in ipairs(order) do
     local s = per_seq[seq]
@@ -80,28 +116,32 @@ function M.build_bumps(notes, mapping, opts)
     end)
     local events, open = {}, {}
     for _, it in ipairs(s.items) do
-      events[#events + 1] = { t = it.start, trigger = it.trigger, on = true }
+      events[#events + 1] = event(it.start, it.press, M.press_role(it.pitch), 1)
       if it.release then
-        local r = open[it.trigger]
-        if r and r > it.start + M.EPS then
+        local r = open[it.unpress]
+        if r and r.stop > it.start + M.EPS then
           -- überlappende Noten: ein gehaltener Bereich, nur ein Release am Ende
-          if it.stop > r then open[it.trigger] = it.stop end
+          if it.stop > r.stop then r.stop = it.stop end
         else
           if r then
-            events[#events + 1] = { t = math.max(0, math.min(r, it.start - M.RELEASE_GAP)), trigger = it.trigger, on = false }
+            events[#events + 1] = event(math.max(0, math.min(r.stop, it.start - M.RELEASE_GAP)), it.unpress, r.role, 0)
           end
-          open[it.trigger] = it.stop
+          open[it.unpress] = { stop = it.stop, role = M.unpress_role(it.pitch) }
         end
+      elseif it.unpress ~= "" then
+        events[#events + 1] = event(it.stop, it.unpress, M.unpress_role(it.pitch), 0)
       end
     end
-    for trig, stop in pairs(open) do events[#events + 1] = { t = stop, trigger = trig, on = false } end
+    for a, r in pairs(open) do events[#events + 1] = event(r.stop, a, r.role, 0) end
     for _, e in ipairs(events) do e.t = round_ms(e.t) end
     table.sort(events, function(a, b)
       if a.t ~= b.t then return a.t < b.t end
-      if a.on ~= b.on then return not a.on end -- Release vor Press
-      return a.trigger < b.trigger
+      if a.edge ~= b.edge then return a.edge < b.edge end -- Note-Ende vor Note-Anfang
+      if a.trigger ~= b.trigger then return a.trigger < b.trigger end
+      return a.role < b.role
     end)
-    bumps[#bumps + 1] = { seq = seq, cue = s.cue, name = s.name, key = s.key, events = events }
+    for _, e in ipairs(events) do e.edge = nil end
+    bumps[#bumps + 1] = { seq = seq, name = s.name, key = s.key, events = events }
   end
   return bumps
 end
@@ -282,10 +322,10 @@ function M.make_doc(info, markers, bumps)
   end
   for i, b in ipairs(bumps) do
     local ev = {}
-    for k, e in ipairs(b.events) do ev[k] = { e.t, e.trigger, e.on and 1 or 0 } end
+    for k, e in ipairs(b.events) do ev[k] = { e.t, e.trigger, e.on and 1 or 0, e.role, e.cue } end
     -- Migration für Shows von vor 3.0 (einzige Stelle in Reaper): Bump-Sequenzen hießen damals nur nach der Note.
     -- note trägt diesen Namen, damit das Plugin ihn als früher vergeben erkennt und ersetzt.
-    doc.bumps[i] = { seq = b.seq, cue = b.cue, name = M.seq_name(b.name, info.project_name), note = b.name, key = b.key, ev = ev }
+    doc.bumps[i] = { seq = b.seq, name = M.seq_name(b.name, info.project_name), note = b.name, key = b.key, ev = ev }
   end
   doc.exec = info.exec
   return doc

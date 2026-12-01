@@ -9,6 +9,15 @@ local function evs(b)
   return table.concat(t, ", ")
 end
 
+-- Events mit Rolle und Ziel-Cue: "1.000 Top 60p, 2.000 Goto 2 60u"
+local function acts(b)
+  local t = {}
+  for _, e in ipairs(b.events) do
+    t[#t + 1] = string.format("%.3f %s %s", e.t, require("ma3ts.protocol").action(e.trigger, e.on, e.cue), e.role)
+  end
+  return table.concat(t, ", ")
+end
+
 ---------------------------------------------------------------- Bumps
 do
   local map = {
@@ -25,7 +34,7 @@ do
   eq(evs(b[1]), "1.000 Top on", "Top nur Press")
   eq(evs(b[2]), "2.000 Temp on, 2.980 Temp off, 3.000 Temp on, 4.000 Temp off", "Temp: Release vor erneutes Press")
   eq(b[3].seq, 28, "Goto-Sequenz")
-  eq(b[3].cue, 3, "Goto-Cue")
+  eq(b[3].events[1].cue, 3, "Goto-Cue am Event")
   eq(b[1].seq .. " " .. b[2].seq .. " " .. b[3].seq, "25 26 28", "deaktiviert/ohne Trigger/ohne Mapping ignoriert")
   local b2 = core.build_bumps({ { pitch = 1, start = 1, stop = 5 }, { pitch = 1, start = 2, stop = 3 } }, map)
   eq(evs(b2[1]), "1.000 Temp on, 2.000 Temp on, 5.000 Temp off", "Überlappung: ein Release am Ende")
@@ -87,6 +96,43 @@ do
   check(core.signature({ y = { 2, 1 } }) ~= core.signature({ y = { 1, 2 } }), "Signatur: Reihenfolge in Listen zählt")
 end
 
+---------------------------------------------------------------- Bumps: Press und Unpress
+do
+  local function one(m, notes) return core.build_bumps(notes or { { pitch = 60, start = 1, stop = 2 } }, { [60] = m })[1] end
+  eq(acts(one({ seq = 5, trigger = "Temp" })), "1.000 Temp 60p, 2.000 Temp~ 60u", "Temp: Loslassen ohne eigene Wahl")
+  eq(acts(one({ seq = 5, trigger = "Top" })), "1.000 Top 60p", "Top: nichts am Note-Ende")
+  eq(acts(one({ seq = 5, trigger = "Top", off = "Go+" })), "1.000 Top 60p, 2.000 Go+ 60u", "Top, am Ende Go+")
+  eq(acts(one({ seq = 5, trigger = "Temp", off = "none" })), "1.000 Temp 60p", "Temp ohne Loslassen")
+  eq(acts(one({ seq = 5, trigger = "Goto", cue = 1, off = "Goto", off_cue = 2 })), "1.000 Goto 1 60p, 2.000 Goto 2 60u",
+    "Goto Cue 1, am Ende Goto Cue 2")
+  eq(acts(one({ seq = 5, trigger = "Top", off = "Goto" })), "1.000 Top 60p, 2.000 Goto 1 60u", "Unpress Goto ohne Cue: Cue 1")
+  eq(acts(one({ seq = 5, trigger = "Top", off = "release" })), "1.000 Top 60p", "Loslassen geht nur bei Triggern mit Release")
+  eq(acts(one({ seq = 5, trigger = "Top", off = "Temp~" })), "1.000 Top 60p, 2.000 Temp~ 60u", "Loslassen eines anderen Triggers")
+  eq(acts(one({ seq = 5, trigger = "Temp", off = "Temp~" })), "1.000 Temp 60p, 2.000 Temp~ 60u", "eigener Release wie Loslassen")
+  eq(acts(one({ seq = 5, trigger = "Top", off = "Blink" })), "1.000 Top 60p", "unbekannte Unpress-Action: nichts")
+  -- direkt folgende Noten: Unpress vor dem nächsten Press, Loslassen RELEASE_GAP davor
+  local two = { { pitch = 60, start = 1, stop = 2 }, { pitch = 60, start = 2, stop = 3 } }
+  eq(acts(one({ seq = 5, trigger = "Top", off = "Go+" }, two)), "1.000 Top 60p, 2.000 Go+ 60u, 2.000 Top 60p, 3.000 Go+ 60u",
+    "gleiche Zeit: Note-Ende zuerst")
+  eq(acts(one({ seq = 5, trigger = "Temp" }, two)), "1.000 Temp 60p, 1.980 Temp~ 60u, 2.000 Temp 60p, 3.000 Temp~ 60u",
+    "Loslassen rückt vor das nächste Press")
+  -- überlappende Noten mit Unpress-Trigger: jede Note hat ihr Ende
+  local over = { { pitch = 60, start = 1, stop = 5 }, { pitch = 60, start = 2, stop = 3 } }
+  eq(acts(one({ seq = 5, trigger = "Top", off = "Go+" }, over)), "1.000 Top 60p, 2.000 Top 60p, 3.000 Go+ 60u, 5.000 Go+ 60u",
+    "Überlappung mit Unpress-Trigger")
+  -- zwei Noten auf einer Sequenz: eigene Rollen
+  local b = core.build_bumps({ { pitch = 60, start = 1, stop = 2 }, { pitch = 62, start = 1.5, stop = 3 } },
+    { [60] = { seq = 5, trigger = "Top", off = "Go+" }, [62] = { seq = 5, trigger = "Temp" } })
+  eq(acts(b[1]), "1.000 Top 60p, 1.500 Temp 62p, 2.000 Go+ 60u, 3.000 Temp~ 62u", "Rollen je Note")
+  eq(b[1].key, "Top", "Taste: Trigger der ersten Note")
+  -- Actions eines Eintrags
+  local p, u = core.bump_actions({ trigger = "Goto", cue = 3, off = "Go+" })
+  eq(p .. "|" .. u, "Goto 3|Go+", "bump_actions")
+  eq(core.off_of({ trigger = "Flash" }), "release", "off_of: Standard bei Release")
+  eq(core.off_of({ trigger = "Go+" }), "none", "off_of: Standard ohne Release")
+  eq(core.off_of({ trigger = "Temp", off = "Swop~" }), "Swop~", "off_of: Loslassen eines anderen Triggers")
+end
+
 ---------------------------------------------------------------- Dokument besteht die Prüfung des Plugins
 do
   local protocol = require("ma3ts.protocol")
@@ -97,8 +143,8 @@ do
     tc_slot = "selected", slot_offset = 3600, main_seq = 40, main_trigger = "Goto", tag = "Show" },
     markers, bumps)
   eq(protocol.check_doc(doc), nil, "vollständiges Dokument wird angenommen")
-  eq(doc.bumps[1].cue, 1, "Goto ohne eingetragene Cue bekommt Cue 1")
-  eq(doc.bumps[2].cue, nil, "Trigger ohne Cue sendet keine Cue")
+  eq(doc.bumps[1].ev[1][5], 1, "Goto ohne eingetragene Cue bekommt Cue 1")
+  eq(doc.bumps[2].ev[1][5], nil, "Trigger ohne Cue sendet keine Cue")
   eq(doc.main.name, "Main - Opening", "Main-Name: Projekt hinten")
 end
 

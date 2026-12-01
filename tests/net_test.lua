@@ -70,7 +70,7 @@ end
 local function run(cl, n) for _ = 1, n or 3 do clock = clock + 2.1; cl:poll() end end
 local function sync_doc(project, tc, markers)
   return core.make_doc({ project_id = project, project_name = "Key", tc_no = tc, main_seq = markers and 40 or nil },
-    markers, { { seq = 30, name = "A", events = { { t = 1, trigger = "Top", on = true } } } })
+    markers, { { seq = 30, name = "A", events = { { t = 1, trigger = "Top", on = true, role = "60p" } } } })
 end
 
 ---------------------------------------------------------------- ohne Schlüssel: Verbindung, Listen, großer Sync
@@ -133,7 +133,7 @@ do
   local res, times
   cl.on_result = function(r) res = r end
   cl.on_times = function(t) times = t end
-  cl:watch_times(40)
+  cl:watch_times({ seq = 40 })
   cl:start_sync(sync_doc("{BIG}", 3, markers))
   run(cl, 1)
   check(res and res.ok and res.times.seq == 40 and res.times.cues["{T1}"].b.f == 2, "Sync bringt die Cue-Zeiten mit")
@@ -162,9 +162,20 @@ do
   asks = sent_count('"t":"times"')
   clock = clock + 3 * netlib.TIMES_EVERY; cl:poll(); cl:poll()
   eq(sent_count('"t":"times"'), asks, "ohne Main-Sequenz keine Abfrage")
-  cl:watch_times(777)
+  cl:watch_times({ seq = 777 })
   clock = clock + netlib.TIMES_EVERY; cl:poll(); cl:poll()
   check(times and times.seq == 777 and next(times.cues) == nil, "Sequenz fehlt in MA: keine Cues")
+
+  -- Bump-Actions: Abfrage mit Timecode und Projekt, auch ohne Main-Sequenz
+  cl:watch_times({ tc = 3, pid = "{BIG}" })
+  times = nil
+  clock = clock + netlib.TIMES_EVERY; cl:poll(); cl:poll()
+  check(times and times.tc == 3 and times.bumps and times.bumps["30"] ~= nil, "Abfrage meldet die Bump-Tracks des Projekts")
+  eq(times and times.bumps["30"].ev.Top[1], 1000, "Event in ms")
+  cl:watch_times({ tc = 3 })
+  asks = sent_count('"t":"times"')
+  clock = clock + 3 * netlib.TIMES_EVERY; cl:poll(); cl:poll()
+  eq(sent_count('"t":"times"'), asks, "Timecode ohne Projekt-ID: keine Abfrage")
 end
 
 ---------------------------------------------------------------- Protokollversion passt nicht

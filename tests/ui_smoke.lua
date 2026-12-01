@@ -1,5 +1,6 @@
 -- tests/ui_smoke.lua: läuft in REAPER (über tests/ui_smoke.sh). Legt Noten und Marker an, zeichnet alle Tabs
--- in vielen Zuständen (Ziele, Goto, Art-Net, Kopie, unlesbar, Altprojekt, Konflikt, Hinweise, Follow-Nachfrage, Cue-Zeiten) und
+-- in vielen Zuständen (Ziele, Goto, Art-Net, Kopie, unlesbar, Altprojekt, Konflikt, Hinweise, Follow-Nachfrage, Cue-Zeiten,
+-- Bump-Actions) und
 -- protokolliert Fehler.
 local repo = os.getenv("MA3TS_REPO") or "."
 local log = assert(io.open(os.getenv("MA3TS_UI_LOG") or "/tmp/ma3ts_ui_smoke.txt", "w"))
@@ -150,6 +151,48 @@ STEPS[128] = function(song)
   api.net.connected = false
 end
 
+-- Bump-Actions: Press/Unpress mit Ziel-Cues, Abweichung in MA im Tab Bumps (Frames 135-149), Alle übernehmen
+STEPS[132] = function(song)
+  song.S.bumps = { [62] = { seq = 12, trigger = "Goto", cue = 1, off = "Goto", off_cue = 2, enabled = true },
+    [64] = { seq = 13, trigger = "Flash", enabled = true } }
+  song:changed()
+end
+local protocol = require("ma3ts.protocol")
+STEPS[134] = function(song)
+  api.net.connected, api.net.last_rx = true, reaper.time_precise() + 1000
+  local doc, reps = song.R.doc, {}
+  local change = { Flash = "Top", ["Flash~"] = "Go+" } -- in MA geändert
+  for _, b in ipairs(doc.bumps) do
+    local ev, base = {}, {}
+    for _, e in ipairs(b.ev) do
+      local a = protocol.ev_action(e)
+      base[e[4]] = a
+      a = change[a] or a
+      ev[a] = ev[a] or {}
+      table.insert(ev[a], math.floor(e[1] * 1000 + 0.5))
+    end
+    reps[tostring(b.seq)] = { b = base, ev = ev }
+  end
+  song.times = { seq = song.S.main.seq, cues = {}, tc = song.S.tc_no, off = doc.tc.offset, bumps = reps }
+  local evs = {}
+  for _, b in ipairs(doc.bumps) do for _, e in ipairs(b.ev) do evs[#evs + 1] = b.seq .. ":" .. protocol.ev_action(e) .. "@" .. e[4] end end
+  L("Bump-Events: %s", table.concat(evs, " "))
+  expect(table.concat(evs, " ") == "12:Goto 1@62p 12:Goto 2@62u 13:Flash@64p 13:Flash~@64u", "Bump-Events: %s", table.concat(evs, " "))
+end
+STEPS[138] = function(song)
+  local d, t = song:bump_drifts(), {}
+  for i, x in ipairs(d) do t[i] = x.name .. " " .. x.role .. " " .. x.ma end
+  L("Bump-Abweichungen: %s", table.concat(t, ", "))
+  expect(#d == 2 and d[1].ma == "Top" and d[2].ma == "Go+", "Bump-Abweichungen: %s", table.concat(t, ", "))
+end
+STEPS[146] = function(song)
+  song:adopt_all()
+  local b = song.S.bumps[64]
+  L("Nach Alle übernehmen: Press %s, Unpress %s, Abweichungen %d", tostring(b.trigger), tostring(b.off), #song:bump_drifts())
+  expect(b.trigger == "Top" and b.off == "Go+" and #song:bump_drifts() == 0, "Alle übernehmen: %s/%s", tostring(b.trigger), tostring(b.off))
+  api.net.connected = false
+end
+
 local function tick()
   n = n + 1
   local tab = math.floor(n / 15) % 4 + 1
@@ -160,7 +203,7 @@ local function tick()
     fails = fails + 1
     if fails < 5 then L("FEHLER Tab %d Frame %d: %s", tab, n, tostring(ef)) end
   end
-  if n < 130 then reaper.defer(tick) return end
+  if n < 160 then reaper.defer(tick) return end
   -- Der Art-Net-Schalter darf nicht wandern: gleiche Breite für jede Zeit, auch bei schmalen Ziffern wie 1
   L("Schrift: \"11\" %.1f px, \"00\" %.1f px", api.text_width("11"), api.text_width("00"))
   local w0 = api.switch_width("Art-Net", "00:00:00:00")

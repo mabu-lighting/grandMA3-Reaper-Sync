@@ -1,8 +1,8 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.9.0
+-- @version 4.10.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
---   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
+--   MIDI-Noten zu Bumps auf Sequenzen: Press am Note-Anfang, Unpress (Loslassen oder ein anderer Trigger) am Ende.
 --   Übertragung über einen eigenen UDP-Socket an das grandMA3-Plugin "ReaperSync".
 --
 -- Dieses Script ist nur Oberfläche und Schleife. Song-Zustand und Sync: ma3ts/songs.lua.
@@ -86,16 +86,21 @@ local function rgba(rgb) return (rgb << 8) | 0xFF end
 local C = {}
 for k, v in pairs(palette) do C[k] = rgba(v) end
 local TRIG_COLOR = {
-  ["Top"] = C.green, ["Go+"] = C.blue, ["Goto"] = C.accent, ["Temp"] = C.warn,
-  ["Flash"] = rgba(0xFF8A3D), ["Swop"] = rgba(0xFF5C8A), ["On"] = rgba(0x9BE15D), ["Off"] = rgba(0x8A909C), ["Toggle"] = rgba(0xB18CFF),
+  ["Top"] = C.green, ["Go+"] = C.blue, ["Go-"] = C.blue, ["Goto"] = C.accent, ["Temp"] = C.warn,
+  ["Flash"] = rgba(0xFF8A3D), ["Swop"] = rgba(0xFF5C8A), ["Black"] = rgba(0x8A909C), ["On"] = rgba(0x9BE15D),
+  ["Off"] = rgba(0x8A909C), ["Toggle"] = rgba(0xB18CFF), ["Pause"] = rgba(0xB18CFF), ["Kill"] = rgba(0xFF5C8A),
 }
 local TRIG_HINT = {
-  ["Top"] = "Startet die Sequenz beim ersten Cue", ["Go+"] = "Nächster Cue", ["Goto"] = "Springt auf einen festen Cue",
-  ["Temp"] = "An, solange die Note läuft", ["Flash"] = "Flash, solange die Note läuft", ["Swop"] = "Swop, solange die Note läuft",
-  ["On"] = "Schaltet ein", ["Off"] = "Schaltet aus", ["Toggle"] = "Schaltet um",
+  ["Top"] = "Startet die Sequenz beim ersten Cue", ["Go+"] = "Nächster Cue", ["Go-"] = "Voriger Cue",
+  ["Goto"] = "Springt auf einen festen Cue",
+  ["Temp"] = "An, solange gedrückt", ["Flash"] = "Flash, solange gedrückt", ["Swop"] = "Swop, solange gedrückt",
+  ["Black"] = "Dunkel, solange gedrückt",
+  ["On"] = "Schaltet ein", ["Off"] = "Schaltet aus", ["Toggle"] = "Schaltet um", ["Pause"] = "Hält die Sequenz an",
+  ["Kill"] = "Schaltet die Sequenz ein und alle anderen aus",
 }
 local function trig_color(name) return TRIG_COLOR[name] or C.dim end
 local function needs_cue(trigger) local t = protocol.TRIGGER[trigger]; return t ~= nil and t.cue == true end
+local CUE_W = 54 -- Breite des Ziel-Cue-Felds neben einer Auswahl (Goto)
 
 local ctx = ImGui.CreateContext("MA3 Timecode Sync")
 local F = { regular = ImGui.CreateFont("sans-serif"), bold = ImGui.CreateFont("sans-serif", ImGui.FontFlags_Bold) }
@@ -547,22 +552,53 @@ local function follow_prompt()
   end
 end
 
--- Fade/Delay in MA geändert: alle übernehmen oder alle wieder aus Reaper schreiben (einzeln: Tabelle im Tab Main)
+-- Action als Text für die Oberfläche: "Temp~" → "Temp loslassen", "" → "–"
+local function action_text(a)
+  local token, on, cue = protocol.parse_action(a)
+  if not token then return "–" end
+  return token .. (on and "" or " loslassen") .. (cue and (" " .. protocol.num_text(cue)) or "")
+end
+
+local adopt_note = nil -- Hinweis nach "Alle übernehmen": was Reaper nicht abbilden kann
+
+local function skipped_note(skipped)
+  if #skipped == 0 then return nil end
+  local names = {}
+  for i, d in ipairs(skipped) do names[i] = string.format("%s: %s", d.name, action_text(d.ma)) end
+  return "Nicht übernommen, Reaper kennt die Action nicht: " .. table.concat(names, ", ")
+end
+
+-- In MA geändert (Fade/Delay der Cues, Actions der Bumps): alles übernehmen oder alles wieder aus Reaper schreiben.
+-- Einzeln: Tabellen in den Tabs Main und Bumps.
 local function drift_prompt()
   if S._pending then return end
-  local drifts = song:drifts()
-  if #drifts == 0 then return end
-  local ids = {}
-  for i, d in ipairs(drifts) do ids[i] = d.id end
+  local drifts, bdrifts = song:drifts(), song:bump_drifts()
+  if #drifts + #bdrifts == 0 then
+    adopt_note = nil
+    return
+  end
+  local parts = {}
+  if #drifts == 1 then parts[1] = string.format('"%s": Fade/Delay', drifts[1].name)
+  elseif #drifts > 1 then parts[1] = string.format("%d Cues: Fade/Delay", #drifts) end
+  if #bdrifts == 1 then
+    local d = bdrifts[1]
+    parts[#parts + 1] = string.format('"%s": %s %s statt %s', d.name, d.unpress and "Unpress" or "Press", action_text(d.ma), action_text(d.want))
+  elseif #bdrifts > 1 then
+    parts[#parts + 1] = string.format("%d Bump-Actions", #bdrifts)
+  end
   status_dot(C.warn)
-  ImGui.Text(ctx, #drifts == 1 and string.format('"%s": Fade/Delay in MA geändert', drifts[1].name)
-    or string.format("%d Cues: Fade/Delay in MA geändert", #drifts))
+  ImGui.Text(ctx, table.concat(parts, " · ") .. " in MA geändert")
   ImGui.SameLine(ctx, 0, 12)
-  if ImGui.SmallButton(ctx, "Übernehmen##adopt_all") then song:adopt(ids) end
-  hint("Schreibt die Werte aus MA in die Marker (in Sekunden).")
+  if ImGui.SmallButton(ctx, (#drifts + #bdrifts > 1 and "Alle übernehmen" or "Übernehmen") .. "##adopt_all") then
+    adopt_note = skipped_note(song:adopt_all())
+  end
+  hint("Schreibt die Werte aus MA nach Reaper: Fade/Delay in die Marker (in Sekunden), Actions in die Bumps.")
   ImGui.SameLine(ctx)
-  if sync_button("In Cues schreiben##write_all", true) then song:write_times(ids) end
-  hint("Schreibt die Werte aus Reaper in die Cues und ersetzt die Werte aus MA.")
+  if sync_button((#drifts + #bdrifts > 1 and "Alle aus Reaper schreiben" or "Aus Reaper schreiben") .. "##write_all", true) then
+    song:write_all()
+  end
+  hint("Schreibt die Werte aus Reaper nach MA und ersetzt die Änderungen in MA.")
+  if adopt_note then ImGui.TextColored(ctx, C.warn, adopt_note) end
 end
 
 -- Song-Nummer: füllt die leeren Ziele nach dem Schema der Show (core.song_targets). Steht nur da, solange ein Ziel
@@ -802,10 +838,11 @@ local function tab_main()
   ImGui.TextColored(ctx, C.faint, "Fade/Delay: 2b = 2 Beats, 1t = 1 Takt, 2,6 = Sekunden, leer = Standard  ·  im Marker: \"Name /f2b /d1t ++\"")
 end
 
+-- Auswahl der Press-Action (alle Trigger)
 local function trigger_combo(id, current)
   local changed, value = false, current
   ImGui.PushStyleColor(ctx, ImGui.Col_Text, trig_color(current))
-  ImGui.SetNextItemWidth(ctx, -1)
+  ImGui.SetNextItemWidth(ctx, needs_cue(current) and -CUE_W or -1)
   local open = ImGui.BeginCombo(ctx, "##" .. id, current or "Trigger")
   ImGui.PopStyleColor(ctx)
   if open then
@@ -813,11 +850,74 @@ local function trigger_combo(id, current)
       ImGui.PushStyleColor(ctx, ImGui.Col_Text, trig_color(t.name))
       if ImGui.Selectable(ctx, t.name, t.name == current) then changed, value = true, t.name end
       ImGui.PopStyleColor(ctx)
-      hint((TRIG_HINT[t.name] or t.name) .. (t.release and "  (Press + Release)" or ""))
+      hint(TRIG_HINT[t.name] or t.name)
     end
     ImGui.EndCombo(ctx)
   end
   return changed, value
+end
+
+-- Unpress-Action (core.off_of): Loslassen (nur bei Triggern mit Release), nichts oder ein Trigger
+local function off_text(b, off)
+  if off == core.OFF_NONE then return "–" end
+  if off == core.OFF_RELEASE then return "Loslassen" end
+  if protocol.TRIGGER[off] then return off end
+  return action_text(off)
+end
+
+local function off_combo(id, b)
+  local current = core.off_of(b)
+  local changed, value = false, current
+  local cue = protocol.TRIGGER[current] and protocol.TRIGGER[current].cue
+  local tok = protocol.TRIGGER[current] and current or b.trigger
+  ImGui.PushStyleColor(ctx, ImGui.Col_Text, current == core.OFF_NONE and C.dim or trig_color(tok))
+  ImGui.SetNextItemWidth(ctx, cue and -CUE_W or -1)
+  local open = ImGui.BeginCombo(ctx, "##" .. id, off_text(b, current))
+  ImGui.PopStyleColor(ctx)
+  if open then
+    local rel = protocol.TRIGGER[b.trigger] and protocol.TRIGGER[b.trigger].release
+    local choices = { core.OFF_NONE }
+    if rel then choices[#choices + 1] = core.OFF_RELEASE end
+    if current ~= core.OFF_NONE and current ~= core.OFF_RELEASE and not protocol.TRIGGER[current] then choices[#choices + 1] = current end
+    for _, t in ipairs(protocol.TRIGGERS) do choices[#choices + 1] = t.name end
+    for _, c in ipairs(choices) do
+      ImGui.PushStyleColor(ctx, ImGui.Col_Text, c == core.OFF_NONE and C.dim or trig_color(protocol.TRIGGER[c] and c or b.trigger))
+      if ImGui.Selectable(ctx, off_text(b, c), c == current) then changed, value = true, c end
+      ImGui.PopStyleColor(ctx)
+      if c == core.OFF_NONE then hint("Am Note-Ende passiert nichts")
+      elseif c == core.OFF_RELEASE then hint("Lässt die Taste am Note-Ende los (Release)")
+      elseif protocol.TRIGGER[c] then hint((TRIG_HINT[c] or c) .. "  (am Note-Ende gedrückt)") end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  return changed, value
+end
+
+-- Ziel-Cue neben der Auswahl (Goto)
+local function cue_input(key, value)
+  ImGui.SameLine(ctx, 0, 4)
+  ImGui.SetNextItemWidth(ctx, CUE_W - 4)
+  return committed(key, song.key, value or core.DEFAULT_CUE, function(v) return ImGui.InputDouble(ctx, "##" .. key, v, 0, 0, "%g") end)
+end
+
+-- Unter der Auswahl: die Action aus MA mit Übernehmen und In MA (protocol.action_state "drift")
+local function bump_drift_line(d)
+  if not d then return end
+  ImGui.AlignTextToFramePadding(ctx)
+  ImGui.TextColored(ctx, C.warn, "MA " .. action_text(d.ma) .. (d.mixed and string.format(" (%d von %d)", d.k, d.n) or ""))
+  hint(d.mixed and "In MA nur bei einem Teil der Events geändert. Übernehmen gilt für alle Noten."
+    or "In MA geändert. Reaper: " .. action_text(d.want))
+  ImGui.SameLine(ctx, 0, 6)
+  if songs.adoptable(d) then
+    if ImGui.SmallButton(ctx, "Übernehmen##a" .. d.role) then song:adopt_bumps({ d.role }) end
+    hint("Schreibt die Action aus MA in den Bump.")
+  else
+    ImGui.BeginDisabled(ctx, true); ImGui.SmallButton(ctx, "Übernehmen##a" .. d.role); ImGui.EndDisabled(ctx)
+    hint("Diese Action kennt Reaper nicht.")
+  end
+  ImGui.SameLine(ctx)
+  if sync_button("In MA##w" .. d.role, true) then song:write_bumps({ d.role }) end
+  hint("Schreibt die Action aus Reaper nach MA und ersetzt die Änderung in MA.")
 end
 
 local function tab_bumps()
@@ -829,16 +929,16 @@ local function tab_bumps()
     text_dim("Keine MIDI-Noten im Projekt")
     return
   end
-  local any_cue = false
-  for _, p in ipairs(list) do local b = S.bumps[p]; if b and needs_cue(b.trigger) then any_cue = true end end
+  local drift = {}
+  for _, d in ipairs(song:bump_drifts()) do drift[d.role] = d end
   local tflags = ImGui.TableFlags_RowBg | ImGui.TableFlags_ScrollY | ImGui.TableFlags_BordersInnerH | ImGui.TableFlags_PadOuterX
-  if ImGui.BeginTable(ctx, any_cue and "bumps_cue" or "bumps", any_cue and 5 or 4, tflags, 0, -1) then
+  if ImGui.BeginTable(ctx, "bumps2", 5, tflags, 0, -1) then
     ImGui.TableSetupScrollFreeze(ctx, 0, 1)
     ImGui.TableSetupColumn(ctx, "", ImGui.TableColumnFlags_WidthFixed, 40)
-    ImGui.TableSetupColumn(ctx, "Note", ImGui.TableColumnFlags_WidthStretch, 1.1)
-    ImGui.TableSetupColumn(ctx, "Sequenz", ImGui.TableColumnFlags_WidthStretch, 1.4)
-    ImGui.TableSetupColumn(ctx, "Trigger", ImGui.TableColumnFlags_WidthFixed, 96)
-    if any_cue then ImGui.TableSetupColumn(ctx, "Cue", ImGui.TableColumnFlags_WidthFixed, 56) end
+    ImGui.TableSetupColumn(ctx, "Note", ImGui.TableColumnFlags_WidthStretch, 1.0)
+    ImGui.TableSetupColumn(ctx, "Sequenz", ImGui.TableColumnFlags_WidthStretch, 1.3)
+    ImGui.TableSetupColumn(ctx, "Press", ImGui.TableColumnFlags_WidthStretch, 0.9)
+    ImGui.TableSetupColumn(ctx, "Unpress", ImGui.TableColumnFlags_WidthStretch, 0.9)
     ImGui.TableHeadersRow(ctx)
     for _, p in ipairs(list) do
       local info = R.pitches[p]
@@ -864,14 +964,20 @@ local function tab_bumps()
       ImGui.TableNextColumn(ctx)
       local c3, trig = trigger_combo("t" .. p, b.trigger)
       if c3 then b.trigger = trig; put() end
-      if any_cue then
-        ImGui.TableNextColumn(ctx)
-        if needs_cue(b.trigger) then
-          ImGui.SetNextItemWidth(ctx, -1)
-          local c4, cue = committed("cue" .. p, song.key, b.cue or core.DEFAULT_CUE,
-            function(v) return ImGui.InputDouble(ctx, "##cue", v, 0, 0, "%g") end)
-          if c4 then b.cue = cue; put() end
+      if needs_cue(b.trigger) then
+        local c4, cue = cue_input("cue" .. p, b.cue)
+        if c4 then b.cue = cue; put() end
+      end
+      bump_drift_line(drift[core.press_role(p)])
+      ImGui.TableNextColumn(ctx)
+      if protocol.TRIGGER[b.trigger] then
+        local c5, off = off_combo("o" .. p, b)
+        if c5 then b.off = off; put() end
+        if needs_cue(core.off_of(b)) then
+          local c6, cue = cue_input("ocue" .. p, b.off_cue)
+          if c6 then b.off_cue = cue; put() end
         end
+        bump_drift_line(drift[core.unpress_role(p)])
       end
       ImGui.PopID(ctx)
     end

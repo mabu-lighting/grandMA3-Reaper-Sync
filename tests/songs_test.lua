@@ -27,7 +27,7 @@ local function fake_net()
   function net:ready() return true end
   function net:start_sync(doc)
     self.started[#self.started + 1] = { id = doc.project.id, takeover = doc.takeover, drop_follow = doc.drop_follow,
-      force_times = doc.force_times, exec = doc.exec }
+      force_times = doc.force_times, force_bumps = doc.force_bumps, exec = doc.exec }
   end
   function net:watch_times(seq) self.watched = seq end
   return net
@@ -243,7 +243,7 @@ do
   A.markers = { { id = "{M1}", name = "Eins", fade = 2, delay = 0 }, { id = "{M2}", name = "Zwei", fade = 1 }, { id = "{M3}", name = "Drei" } }
   song:changed()
   E.frame()
-  eq(net.watched, 40, "fragt die Cue-Zeiten der Main-Sequenz ab")
+  eq(net.watched.seq, 40, "fragt die Cue-Zeiten der Main-Sequenz ab")
   net.connected = true
   net.on_times({ seq = 40, cues = {
     ["{M1}"] = { n = "1", f = { i = 5, o = CT }, d = { i = 0, o = CT }, b = { f = 2, d = 0 } },
@@ -490,4 +490,76 @@ do
   q[1] = json.encode({ t = "times", id = ask and ask.id, seq = 40, cues = {} })
   poll()
   eq(E.song.times and E.song.times.seq, 40, "net ruft on_times von songs")
+end
+
+---------------------------------------------------------------- Bump-Actions: Abweichung in MA, Übernehmen, Schreiben
+do
+  local core = require("ma3ts.core")
+  local E = fresh_song()
+  local song, net = E.song, E.net
+  local base_analyze = E.project.analyze
+  E.project.analyze = function(S)
+    local R = base_analyze(S)
+    local doc = core.make_doc({ project_id = S.project_id, tc_no = S.tc_no }, nil, core.build_bumps(E.active.notes or {}, S.bumps))
+    R.doc.bumps, R.doc.tc.offset = doc.bumps, 0
+    return R
+  end
+  local A = E.tab("/songs/A.RPP", "A")
+  A.notes = { { pitch = 60, start = 1, stop = 2 }, { pitch = 60, start = 3, stop = 4 } }
+  A.pitches = { [60] = { label = "Kick", count = 2 } }
+  E.frame(nil, A)
+  E.setup("Opening", 7)
+  local function temp() song.S.bumps[60] = { seq = 25, trigger = "Temp", enabled = true }; song:changed() end
+  temp()
+  local function report(ev, b)
+    net.on_times({ tc = 7, off = 0, bumps = { ["25"] = { b = b or { ["60p"] = "Temp", ["60u"] = "Temp~" }, ev = ev } } })
+  end
+  eq(#song:bump_drifts(), 0, "ohne Verbindung keine Abweichung")
+  net.connected = true
+  report({ Temp = { 1000, 3000 }, ["Temp~"] = { 2000, 4000 } })
+  eq(#song:bump_drifts(), 0, "MA wie Reaper: keine Abweichung")
+
+  report({ Top = { 1000, 3000 }, ["Go+"] = { 2000, 4000 } })
+  local d = song:bump_drifts()
+  check(#d == 2 and d[1].role == "60p" and d[1].ma == "Top" and d[2].role == "60u" and d[2].ma == "Go+", "Press und Unpress in MA geändert")
+  check(d[1].name == "Kick" and not d[1].unpress and d[2].unpress, "mit Name und Art")
+  check(songs.adoptable(d[1]) and songs.adoptable(d[2]), "beide übernehmbar")
+
+  -- nur den Press übernehmen: am Note-Ende bleibt das Loslassen von Temp
+  eq(#song:adopt_bumps({ "60p" }), 0, "übernommen")
+  eq(song.S.bumps[60].trigger, "Top", "Press aus MA")
+  eq(song.S.bumps[60].off, "Temp~", "Unpress bleibt Temp loslassen")
+  d = song:bump_drifts()
+  check(#d == 1 and d[1].role == "60u", "Unpress weiter abweichend")
+  song:adopt_bumps({ "60u" })
+  eq(song.S.bumps[60].off, "Go+", "Unpress aus MA")
+  eq(#song:bump_drifts(), 0, "danach keine Abweichung")
+  check(mentions(E.saved(A).bumps["60"].off, "Go+"), "gespeichert im Projekt")
+
+  -- Goto mit Ziel-Cue; Release als Press und unbekannte Tokens kann Reaper nicht übernehmen
+  temp()
+  report({ ["Goto 2"] = { 1000, 3000 }, Learn = { 2000, 4000 } })
+  local skipped = song:adopt_all()
+  eq(song.S.bumps[60].trigger .. " " .. song.S.bumps[60].cue, "Goto 2", "Goto mit Cue aus MA")
+  check(#skipped == 1 and skipped[1].role == "60u" and skipped[1].ma == "Learn", "Learn kennt Reaper nicht")
+  temp()
+  report({ ["Temp~"] = { 1000, 2000, 3000, 4000 } }, {})
+  d = song:bump_drifts()
+  eq(songs.adoptable(d[1]), false, "Release als Press: nicht übernehmbar")
+
+  -- In MA schreiben: force_bumps, einzeln oder alle
+  temp()
+  report({ Top = { 1000, 3000 }, ["Go+"] = { 2000, 4000 } })
+  eq(E.sends(function() song:write_bumps({ "60u" }) end), 1, "In MA: ein Sync")
+  eq(table.concat(E.last().force_bumps, ","), "60u", "mit force_bumps")
+  song:on_result({ ok = true, msg = "ok" })
+  song:write_all()
+  eq(table.concat(E.last().force_bumps, ","), "60p,60u", "Alle aus Reaper schreiben")
+  eq(E.last().force_times, nil, "ohne Cue-Abweichung keine force_times")
+
+  -- Antwort für einen anderen Timecode zählt nicht
+  net.on_times({ tc = 8, off = 0, bumps = { ["25"] = { ev = { Top = { 1000 } } } } })
+  eq(#song:bump_drifts(), 0, "anderer Timecode: keine Abweichung")
+  E.frame()
+  eq(net.watched.tc .. " " .. tostring(net.watched.pid), "7 " .. song.S.project_id, "fragt Timecode und Projekt ab")
 end
