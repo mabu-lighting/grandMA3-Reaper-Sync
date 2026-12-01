@@ -42,7 +42,7 @@ local function fresh_song(net)
     local exec = S.exec_page and { page = S.exec_page, wing = S.exec_wing } or nil
     local doc = { v = protocol.VERSION, project = S.project_id and { id = S.project_id, name = S.project_name } or nil,
       tc = { no = S.tc_no }, content = E.active.content, exec = S.exec_auto and exec or nil }
-    return { doc = doc, sig = json.encode(doc), markers = E.active.markers or {}, pitches = {}, exec = exec }
+    return { doc = doc, sig = json.encode(doc), markers = E.active.markers or {}, pitches = E.active.pitches or {}, exec = exec }
   end }
   -- Fade-Fahnen: E.flags = letzter Stand der Lane (Liste aus plan oder nil = leer und versteckt)
   local flags = { plan = function(markers) return { n = #markers } end, sync = function(_, want) E.flags = want or false end }
@@ -353,6 +353,35 @@ do
   check(not song:can_sync(), "Altprojekt gesperrt")
   song:confirm()
   check(song:can_sync() and song.S.project_id ~= nil, "nach Bestätigung: ID und Sync möglich")
+end
+
+---------------------------------------------------------------- Ziele aus der Song-Nummer
+do
+  local E = fresh_song()
+  local song = E.song
+  local t = E.tab("/songs/02-13_Wunder.RPP", "02-13_Wunder")
+  t.pitches = { [36] = { count = 4, label = "Kick" }, [38] = { count = 2 } }
+  E.frame(nil, t)
+  song.S.bumps[38] = { enabled = true, seq = 77, trigger = "Flash" }
+  song:fill_targets(13)
+  local S = song.S
+  eq(string.format("%s %s %s", S.tc_no, S.main.seq, S.exec_page), "13 1301 23", "TC, Main und Page aus Song 13")
+  eq(S.bumps[36].seq, 1302, "leere Note bekommt 1302")
+  eq(S.bumps[36].label, "Kick", "Name der Note gemerkt (wie bei der Auswahl von Hand)")
+  eq(S.bumps[38].seq, 77, "gesetzte Bump-Sequenz bleibt")
+  local saved = E.saved(t)
+  eq(saved.song_no, 13, "Song-Nummer gespeichert")
+  eq(saved.tc_no, 13, "Ziele gespeichert")
+  check(song:can_sync(), "danach Sync möglich")
+
+  S.tc_no = 4
+  t.pitches[40] = { count = 1 }
+  E.frame("neue Note")
+  song:fill_targets(13)
+  eq(S.tc_no, 4, "zweites Mal: von Hand gesetzte TC bleibt")
+  eq(S.bumps[40].seq, 1303, "neue Note bekommt die nächste freie Nummer")
+  song:new_song()
+  eq(song.S.song_no, nil, "neuer Song: keine Song-Nummer")
 end
 
 ---------------------------------------------------------------- unlesbare Einstellungen werden nicht still überschrieben

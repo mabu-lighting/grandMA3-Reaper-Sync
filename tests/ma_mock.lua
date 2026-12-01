@@ -222,6 +222,7 @@ local COMMANDS = {
     if not MA.pages[no] then local p = obj("Page", "Page " .. no); p.no = no; MA.pages[no] = p end
     return MA.pages[no]
   end },
+  { '^Label Page (%d+) "(.*)"$', function(n, label) local pg = MA.pages[tonumber(n)]; pg.name = ma_strip(label); return pg end },
   { "^Assign Sequence (%d+) At Page (%d+)%.(%d+)$", function(sq, p, n)
     sq, p, n = tonumber(sq), tonumber(p), tonumber(n)
     if MA.pages[p] and MA.seqs[sq] then return MA.put_exec(p, n, MA.seqs[sq]) end

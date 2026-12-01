@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.8.0
+-- @version 4.9.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen mit festem Trigger (Top, Go+, Goto, Temp, Flash, Swop, On, Off, Toggle).
@@ -565,6 +565,46 @@ local function drift_prompt()
   hint("Schreibt die Werte aus Reaper in die Cues und ersetzt die Werte aus MA.")
 end
 
+-- Song-Nummer: füllt die leeren Ziele nach dem Schema der Show (core.song_targets). Steht nur da, solange ein Ziel
+-- fehlt. Die Vorschau folgt dem getippten Wert, gefüllt wird beim Verlassen des Felds oder mit „Eintragen“.
+local function song_row(x0)
+  if S._pending or not core.targets_missing(core.song_targets(S, 1, R.pitches)) then return end
+  row_label("Song-Nr.", x0)
+  ImGui.SetNextItemWidth(ctx, 90)
+  local done, typed = text_input("song_no", song.key, "##song_no", "z. B. 13", S.song_no and tostring(S.song_no) or "")
+  local n = core.song_no(typed)
+  if done and n then song:fill_targets(n); return end
+  ImGui.SameLine(ctx)
+  ImGui.AlignTextToFramePadding(ctx)
+  if not n then
+    text_dim(string.format("füllt leere Ziele: TC n · Main n01 · Bumps ab n02 · Page n+%d", core.SONG_PAGE_OFFSET))
+    return
+  end
+  local t = core.song_targets(S, n, R.pitches)
+  local parts, taken = {}, {}
+  local function check(text, what, no)
+    local name, owner = net:entry(what, no)
+    local other = foreign_owner(owner)
+    if other then taken[#taken + 1] = string.format("%s gehört in MA zu %s", text, other)
+    elseif name and not owner then taken[#taken + 1] = string.format('%s gibt es in MA schon: "%s"', text, name) end
+  end
+  if t.tc then parts[#parts + 1] = "TC " .. t.tc; check("TC " .. t.tc, "tc", t.tc) end
+  if t.main then parts[#parts + 1] = "Main " .. t.main; check("Sequenz " .. t.main, "seq", t.main) end
+  local nb = #t.bumps
+  if nb > 0 then
+    parts[#parts + 1] = nb == 1 and ("Bump " .. t.bumps[1].seq) or string.format("Bumps %d–%d", t.bumps[1].seq, t.bumps[nb].seq)
+    for _, e in ipairs(t.bumps) do check("Sequenz " .. e.seq, "seq", e.seq) end
+  end
+  if t.page then parts[#parts + 1] = "Page " .. t.page end
+  text_dim("→ " .. table.concat(parts, "  ·  "))
+  if S.song_no == n then
+    ImGui.SameLine(ctx, 0, 12)
+    if ImGui.SmallButton(ctx, "Eintragen") then song:fill_targets(n) end
+    hint("Füllt die leeren Ziele. Gesetzte Ziele bleiben.")
+  end
+  for _, w in ipairs(taken) do ImGui.SetCursorPosX(ctx, x0 + LABEL_W); ImGui.TextColored(ctx, C.warn, w) end
+end
+
 local function sync_card()
   local vis = card_begin("sync")
   if vis then
@@ -590,6 +630,7 @@ local function sync_card()
     ImGui.SameLine(ctx, x0 + w - sync_w)
     ImGui.SetCursorPosY(ctx, y)
     if primary_button(song:is_sending() and "Sende …" or "Sync", sync_w, ImGui.GetFrameHeight(ctx), song:can_sync()) then song:sync() end
+    song_row(x0)
 
     ImGui.Spacing(ctx)
     status_line()

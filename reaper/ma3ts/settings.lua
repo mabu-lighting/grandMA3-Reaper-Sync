@@ -35,6 +35,7 @@ function M.defaults()
     exec_page = nil,      -- Page in MA für Main (2xx, protocol.MAIN_HEIGHT hoch) und Bumps (ab 1xx); nil = Executors nicht anfassen
     exec_wing = 1,        -- 1..protocol.WINGS (protocol.exec_plan)
     exec_auto = false,    -- true: bei jedem Sync zuweisen; false: nur mit "Sync + Executors"
+    song_no = nil,        -- Song-Nummer, aus der die leeren Ziele kamen (core.song_targets)
   }
 end
 
@@ -117,7 +118,7 @@ end
 -- Kopie wird neuer Song: neue Identität, keine Ziele; Trigger der Bumps bleiben als Vorlage
 function M.new_song(proj, S)
   S._pending, S.project_id, S.project_path = nil, nil, ""
-  S.tc_no, S.main.seq, S.live, S.tag = nil, nil, false, ""
+  S.tc_no, S.main.seq, S.live, S.tag, S.song_no = nil, nil, false, "", nil
   S.project_name = M.project_name(proj)
   for _, b in pairs(S.bumps) do b.seq = nil end
 end

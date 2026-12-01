@@ -27,9 +27,22 @@ L("LuaSocket: %s", tostring(api.net ~= nil))
 -- anderer Port als 6454: ein MA auf diesem Rechner (onPC) bekommt keinen Timecode aus dem Test
 package.loaded["ma3ts.artnet"].PORT = 16454
 
+local n, fails = 0, 0
+local function expect(ok, fmt, ...) if not ok then fails = fails + 1; L("FEHLER " .. fmt, ...) end end
+
 local STEPS = {
   -- kein Plugin-Port: Abfragen aus dem Test erreichen kein MA (nach dem ersten Frame, der die Einstellungen lädt)
   [2] = function() api.G.port = 19300 end,
+  -- Song-Nummer: erst die Vorschau (Zeile mit Song 7), dann füllen
+  [6] = function(song) song.S.song_no = 7 end,
+  [12] = function(song)
+    song:fill_targets(7)
+    local S, b = song.S, {}
+    for _, p in ipairs({ 60, 62, 64 }) do b[#b + 1] = tostring(S.bumps[p] and S.bumps[p].seq) end
+    local got = string.format("TC %s Main %s Bumps %s Page %s", S.tc_no, S.main.seq, table.concat(b, ","), S.exec_page)
+    L("Song-Nr. 7: %s", got)
+    expect(got == "TC 7 Main 701 Bumps 702,703,704 Page 17", "Ziele aus Song-Nr. 7: %s", got)
+  end,
   [20] = function(song)
     local S = song.S
     S.main.seq, S.tc_no, S.tc_slot, S.tc_offset_mode, S.tc_mode = 11, 1, "selected", "custom", "manual"
@@ -79,8 +92,6 @@ end
 local FLAGS_ON = "Fade 1t@4.00-6.00, Fade 1t@8.00-10.00, Fade 1t@12.00-14.00, Delay 1t@16.00-18.00, "
   .. "Fade 2b@18.00-19.00, Fade 2,6 s@20.00-22.60"
 
-local n, fails = 0, 0
-local function expect(ok, fmt, ...) if not ok then fails = fails + 1; L("FEHLER " .. fmt, ...) end end
 STEPS[117] = function()
   local lane, names, markers, hidden = flag_state()
   L("Fahnen an: Lane %s, versteckt %s, %s; Marker %d; Undo %s", tostring(lane), tostring(hidden), names, markers,

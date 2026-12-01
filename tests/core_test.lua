@@ -254,3 +254,45 @@ do
   eq(d.tc.slot_offset, 14400, "Slot-Offset im Dokument")
   eq(core.make_doc({ tc_no = 2 }, nil, {}).tc.slot, nil, "ohne Auswahl kein Slot")
 end
+
+---------------------------------------------------------------- Ziele aus der Song-Nummer
+do
+  local function S_with(f) local S = { main = { enabled = true }, bumps = {} }; for k, v in pairs(f or {}) do S[k] = v end; return S end
+  local pitches = { [36] = {}, [38] = {}, [40] = {} }
+  local function bumps(t) local o = {} for _, e in ipairs(t.bumps) do o[#o + 1] = e.pitch .. ">" .. e.seq end return table.concat(o, " ") end
+
+  local t = core.song_targets(S_with(), 1, pitches)
+  eq(string.format("%s %s %s", t.tc, t.main, t.page), "1 101 11", "Song 1: TC 1, Main 101, Page 11")
+  eq(bumps(t), "36>102 38>103 40>104", "Bumps ab 102 nach Tonhöhe")
+  t = core.song_targets(S_with(), 13, pitches)
+  eq(string.format("%s %s %s %s", t.tc, t.main, t.bumps[1].seq, t.page), "13 1301 1302 23", "Song 13: TC 13, Main 1301, Bumps ab 1302, Page 23")
+  check(core.targets_missing(t), "leere Ziele fehlen")
+
+  -- gesetzte Ziele bleiben; neue Bumps nehmen keine Nummer, die der Song schon nutzt
+  local S = S_with({ tc_no = 5, exec_page = 7, main = { enabled = true, seq = 1302 }, bumps = { [36] = { seq = 1303 } } })
+  t = core.song_targets(S, 13, pitches)
+  eq(tostring(t.tc) .. tostring(t.main) .. tostring(t.page), "nilnilnil", "gesetzte TC, Main und Page bleiben")
+  eq(bumps(t), "38>1304 40>1305", "Bump-Nummern überspringen benutzte")
+
+  -- ausgeschaltete Bumps und ausgeschaltete Main bekommen nichts
+  S = S_with({ main = { enabled = false }, bumps = { [38] = { enabled = false } } })
+  t = core.song_targets(S, 2, pitches)
+  eq(t.main, nil, "Main aus: keine Main-Sequenz")
+  eq(bumps(t), "36>202 40>203", "ausgeschaltete Note ohne Sequenz")
+
+  -- alles gesetzt: nichts fehlt, auch wenn die Page aus ist
+  S = S_with({ tc_no = 1, main = { enabled = true, seq = 101 }, bumps = { [36] = { seq = 102 } } })
+  check(not core.targets_missing(core.song_targets(S, 1, { [36] = {} })), "alle Ziele gesetzt, Page 0 = aus: nichts fehlt")
+
+  -- nur so viele Bumps, wie in den Block des Songs passen
+  local many = {}
+  for p = 0, 120 do many[p] = {} end
+  t = core.song_targets(S_with(), 3, many)
+  eq(t.bumps[#t.bumps].seq, 399, "Bumps bleiben im Block 302–399")
+
+  eq(core.song_no("13"), 13, "Song-Nummer aus Text")
+  eq(core.song_no("0"), nil, "0 ist keine Song-Nummer")
+  eq(core.song_no("1.5"), nil, "keine ganze Zahl")
+  eq(core.song_no(tostring(core.SONG_MAX + 1)), nil, "Block über dem Pool von MA")
+  check(core.SONG_MAX * core.SONG_BLOCK + core.SONG_BLOCK - 1 <= require("ma3ts.protocol").MAX_POOL, "letzter Block passt in den Pool")
+end

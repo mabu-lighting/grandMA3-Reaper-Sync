@@ -16,7 +16,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.8.0"
+local VERSION = "4.9.0"
 
 local socket_ok, socket = pcall(require, "socket")
 local json_ok, json = pcall(require, "json")
@@ -1588,7 +1588,23 @@ end
 -- Legt Main und Bumps auf die Page. Fremde Executors bleiben unangetastet (Hinweis). Executors dieses Projekts,
 -- die im verwalteten Bereich (plan.managed) nicht mehr gebraucht werden, werden gelöst.
 -- Rückgabe: {page=, main=no|nil, bumps=n, first=, last=, skipped=n, released=n} oder nil
-local function assign_executors(doc, rep)
+-- Page nach dem Projekt benennen, wenn darauf nur Sequenzen dieses Projekts liegen und sie noch den Namen von MA
+-- ("Page 23") oder den früheren Projektnamen (earlier) trägt, oder mit force (doc.force_names). Eine geteilte Page
+-- und ein Name von Hand bleiben.
+local function name_page(page, page_no, project, earlier, force, done, rep)
+  if not (done.main or done.bumps > 0) then return end
+  for _, ex in ipairs(page:Children() or {}) do
+    if exec_object(ex) and cell_owner(ex, project) == "foreign" then return end
+  end
+  local name, cur = PROTOCOL.ma_name(project.name), tostring(page.name or "")
+  if name == "" or cur == name then return end
+  local was = earlier and PROTOCOL.ma_name(earlier) == cur
+  if not (force or was or cur == "" or cur:match("^Page %d+$")) then return end
+  pcall(Cmd, string.format('Label Page %d "%s"', page_no, name))
+  if page.name ~= name then rep.warn(string.format('Page %d ließ sich nicht "%s" nennen', page_no, name)) end
+end
+
+local function assign_executors(doc, earlier, rep)
   local plan, project = PROTOCOL.exec_plan(doc, doc.exec), doc.project
   local page_no = plan.page
   local pages, seqs = DataPool().Pages, DataPool().Sequences
@@ -1652,6 +1668,7 @@ local function assign_executors(doc, rep)
       done.released = done.released + 1
     end
   end
+  name_page(page, page_no, project, earlier, doc.force_names, done, rep)
   return done
 end
 
@@ -1681,6 +1698,10 @@ local function apply(doc)
 
   local rep = new_report()
   local tcd = doc.tc
+  -- Projektname beim letzten Sync, aus der Besitz-Notiz des Timecodes (vor prepare_timecode, das sie neu schreibt)
+  local tc_before = DataPool().Timecodes[tcd.no]
+  local was = tc_before and owner_of(tc_before)
+  local earlier = was and was.id == doc.project.id and was.project or nil
   local tc = prepare_timecode(tcd, doc.project, doc.force_names, rep)
   if not tc then return { ok = false, msg = string.format("Timecode %d konnte nicht angelegt werden", tcd.no) } end
   local shift = time_shift(tc, tcd, rep)
@@ -1703,7 +1724,7 @@ local function apply(doc)
   for _, b in ipairs(bumps) do jobs[#jobs + 1] = plan_bump(b, ctx) end
 
   write_jobs(jobs, ctx.added > 0, rep)
-  local execs = doc.exec and assign_executors(doc, rep)
+  local execs = doc.exec and assign_executors(doc, earlier, rep)
 
   -- der Track selbst bleibt stehen
   for _, t in ipairs(ours) do

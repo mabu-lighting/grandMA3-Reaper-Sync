@@ -239,6 +239,22 @@ function M:adopt(ids)
   return rename(self, fns, "MA3: Zeiten aus MA übernehmen")
 end
 
+-- Leere Ziele aus der Song-Nummer n füllen (core.song_targets); gesetzte Ziele bleiben
+function M:fill_targets(n)
+  local S, pitches = self.S, self.R.pitches
+  local t = core.song_targets(S, n, pitches)
+  S.song_no = n
+  S.tc_no = S.tc_no or t.tc
+  S.main.seq = S.main.seq or t.main
+  S.exec_page = S.exec_page or t.page
+  for _, e in ipairs(t.bumps) do
+    local b = S.bumps[e.pitch] or { enabled = true }
+    b.seq, b.label = e.seq, core.bump_label(e.pitch, pitches[e.pitch].label, b.label)
+    S.bumps[e.pitch] = b
+  end
+  self:changed()
+end
+
 -- "In Cue schreiben": Zeiten aus Reaper über die Änderung in MA schreiben
 function M:write_times(ids) send(self, { force_times = ids }) end
 

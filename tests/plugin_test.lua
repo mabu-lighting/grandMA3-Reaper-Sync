@@ -963,8 +963,21 @@ section("Executors", function()
   eq(at(102).props.Key, "Flash", "Taste Flash")
   eq(at(103).props.Key, "Swap", "Swop heißt in MA Swap")
   eq(#r.warnings, 0, "keine Hinweise: " .. table.concat(r.warnings, " / "))
+  eq(MA.pages[3].name, "Test", "neue Page heißt wie das Projekt")
 
   eq(writes(function() r = P.apply(doc) end, inside(MA.pages[3])), 0, "gleicher Stand: nichts an Page 3")
+  MA.pages[3].name = "Von Hand"
+  P.apply(doc)
+  eq(MA.pages[3].name, "Von Hand", "Name von Hand bleibt")
+  doc.force_names = true
+  P.apply(doc)
+  doc.force_names = nil
+  eq(MA.pages[3].name, "Test", "Alle Namen neu setzen: Page heißt wieder wie das Projekt")
+  doc.project = { id = doc.project.id, name = "Neu" }
+  P.apply(doc)
+  eq(MA.pages[3].name, "Neu", "Projekt umbenannt: Page folgt")
+  doc.project = { id = doc.project.id, name = "Test" }
+  P.apply(doc)
   eq(at(201).props.Height, 2, "zweiter Sync: Main bleibt zwei hoch (der leere Executor 3.301 gehört zu 3.201)")
   eq(#r.warnings, 0, "zweiter Sync ohne Hinweise: " .. table.concat(r.warnings, " / "))
 
@@ -980,6 +993,9 @@ section("Executors", function()
   eq(at(102).props.Object, foreign, "fremder Executor bleibt")
   eq(at(103).props.Object, MA.seqs[43], "nächster Bump auf seinem Platz")
   check(has_warning(r, "3.102", "Fremd"), "Hinweis nennt den belegten Executor: " .. tostring(r.warnings[1]))
+  MA.pages[3].name = "Page 3"
+  P.apply(doc)
+  eq(MA.pages[3].name, "Page 3", "Page mit fremdem Executor behält ihren Namen")
 
   -- weniger Bumps: eigener Executor wird gelöst, die Sequenz bleibt; eigene Sequenz außerhalb des Bereichs bleibt
   MA.put_exec(3, 401, MA.seqs[25])

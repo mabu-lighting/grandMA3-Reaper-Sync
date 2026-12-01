@@ -109,6 +109,10 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
 1. Verbindungsanzeige oben rechts anklicken und die IP der Konsole eintragen (onPC auf demselben Rechner: `127.0.0.1`).
    Sobald das Plugin läuft, steht dort „MA · <Show>“.
 2. **Timecode** wählen: aus der MA-Liste per Suche, oder eine freie Nummer eintippen (dann wird er angelegt).
+   Schneller mit **Song-Nr.** unter der Timecode-Zeile (nur sichtbar, solange ein Ziel fehlt): Die Nummer füllt alle
+   leeren Ziele nach dem Schema Song n → TC n, Main-Sequenz n·100+1, Bumps ab n·100+2 (nach Tonhöhe), Page n+10.
+   Beispiel Song 13: TC 13, Main 1301, Bumps 1302…, Page 23. Gesetzte Ziele bleiben. Die Vorschau zeigt vorher,
+   welche Nummern in MA schon zu einem anderen Projekt gehören. Kommen später Noten dazu, füllt **Eintragen** sie.
    Im Tab **Timecode**, pro Song gespeichert:
    - **TC-Slot:** *Unverändert* (MA-Einstellung bleibt), *Internal*, *Selected* oder *Slot 1–16*
    - **Offset:** *Unverändert*, *Startzeit* (TC-Start aus Reaper: LTC-Item, Projekt-Offset oder manuelle Startzeit)
@@ -221,6 +225,8 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   in der Reihenfolge ihrer Sequenznummern. Wing 2 beginnt bei 216/116, Wing 3 bei 231/131 usw. (15 Spalten je Wing).
 - Die Taste jedes Bumps bekommt seinen Trigger aus Reaper (Temp, Top, Flash, On, Off, Toggle, Go+, Goto; Swop heißt in
   MA *Swap*). Gibt es die Page noch nicht, legt das Plugin sie an.
+- Die Page bekommt den Projektnamen, wenn darauf nur Sequenzen dieses Projekts liegen und sie noch den Namen von MA trägt
+  („Page 23“). Einen Namen von Hand ändert nur *Alle Namen neu setzen*. Eine Page mit fremden Executors behält ihren Namen.
 - Belegt ein fremdes Objekt einen Platz (auch durch einen breiten oder hohen Executor daneben), bleibt es unverändert.
   Der Bump fehlt dann, die anderen rücken nicht nach, und die Sync-Meldung nennt den Executor. Ist 301 belegt, bleibt
   Main einfach hoch.
@@ -271,11 +277,11 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (834 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
+- Unit-Tests: `lua tests/run.lua` (863 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
   allein). Ein Test soll bei einer Regression scheitern und nur dann: geprüft werden Fakten (Werte in MA, Zahl der
   Schreibvorgänge, Nummern und IDs in Hinweisen), nicht Sätze oder interne Notizen.
-  - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Sync-Dokument (besteht die
-    Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
+  - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Ziele aus der
+    Song-Nummer, Sync-Dokument (besteht die Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
   - `artnet_test`: Art-Net-Paket, Stream ID, Ziel-IP, Timecode-Rechnung (`tc.lua`): 24/25/30 fps, 29,97 Drop-Frame,
     gebrochene Bildraten aus Reaper; Sender (Fehler verschwindet beim Ausschalten und bei neuem Ziel; ohne LuaSocket
     nur Anzeige, den Hinweis gibt `net.offline`)
@@ -297,7 +303,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   - `songs_test`: Song-Steuerung mit nachgebauten Reaper-Tabs, je Abschnitt ein neuer Song: Tab-Wechsel, Live, Kopie,
     Altprojekt, unlesbare Einstellungen (nicht überschrieben bis „Neu einrichten“), altes Projekt laden und speichern
     (Bump-Schlüssel als Text), Konflikt, Nachfrage zum Follow-Cue, Abweichung in MA, Übernehmen, In Cue, Tabelle,
-    Executors nur mit Button; Vertrag mit `net.lua` (`net.new` und `net.offline` bieten, was songs.lua laut Quelltext
+    Executors nur mit Button, Ziele aus der Song-Nummer; Vertrag mit `net.lua` (`net.new` und `net.offline` bieten, was songs.lua laut Quelltext
     nutzt; Rückrufe kommen an)
   - `flags_test`: Fade-Fahnen gegen nachgebaute Lane- und Regionen-API: Plan aus Markern, eigene Lane, nur Abweichungen
     ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER

@@ -302,6 +302,51 @@ end
 function M.main_name(project) return M.seq_name("Main", project) end
 
 ---------------------------------------------------------------------------
+-- Ziele aus der Song-Nummer
+---------------------------------------------------------------------------
+
+-- Schema der Show: Song n → Timecode n, Main-Sequenz n·100+1, Bumps ab n·100+2 (nach Tonhöhe), Page n+10.
+-- Song 13 → TC 13, Main 1301, Bumps 1302…, Page 23.
+M.SONG_BLOCK, M.SONG_PAGE_OFFSET = 100, 10
+M.SONG_MAX = (protocol.MAX_POOL + 1) // M.SONG_BLOCK - 1
+
+function M.song_no(v)
+  v = math.tointeger(tonumber(v))
+  return v and v >= 1 and v <= M.SONG_MAX and v or nil
+end
+
+-- Vorschläge für die leeren Ziele von S: {tc=, main=, page=, bumps={{pitch=, seq=}, ...}}; gesetzte Ziele bleiben
+-- (Feld nil). pitches = Noten im Projekt ([Tonhöhe] = ...). Ausgeschaltete Bumps bekommen nichts. Bump-Nummern
+-- überspringen Sequenzen, die der Song schon nutzt, und bleiben im Block des Songs.
+function M.song_targets(S, n, pitches)
+  local base = n * M.SONG_BLOCK
+  local t = { bumps = {} }
+  if not S.tc_no then t.tc = n end
+  if S.main.enabled and not S.main.seq then t.main = base + 1 end
+  if not S.exec_page then t.page = n + M.SONG_PAGE_OFFSET end
+  local used = {}
+  if S.main.seq or t.main then used[S.main.seq or t.main] = true end
+  for _, b in pairs(S.bumps) do if b.seq then used[b.seq] = true end end
+  local open = {}
+  for p in pairs(pitches) do
+    local b = S.bumps[p]
+    if not (b and (b.seq or b.enabled == false)) then open[#open + 1] = p end
+  end
+  table.sort(open)
+  local no = base + 2
+  for _, p in ipairs(open) do
+    while used[no] do no = no + 1 end
+    if no >= base + M.SONG_BLOCK then break end
+    t.bumps[#t.bumps + 1] = { pitch = p, seq = no }
+    used[no] = true
+  end
+  return t
+end
+
+-- Fehlt dem Song ein Ziel, das die Song-Nummer füllen kann? Die Page zählt nicht: 0 = aus ist eine Wahl.
+function M.targets_missing(t) return (t.tc or t.main or t.bumps[1]) ~= nil end
+
+---------------------------------------------------------------------------
 -- Hilfen
 ---------------------------------------------------------------------------
 
