@@ -268,6 +268,10 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   - Marker **verschoben** → nur das Timecode-Event wandert, der Cue bleibt.
   - Marker **neu** → neuer Cue an der passenden Stelle, ohne andere umzunummerieren (z. B. 1.1 zwischen 1 und 2).
   - Marker **gelöscht** → der Cue bleibt stehen (er könnte programmiert sein) und wird als „verwaist“ gemeldet.
+  - Cue in MA **kopiert** (`Copy Cue`) → MA kopiert die Notiz mit, zwei Cues tragen dieselbe Verknüpfung. Es gilt
+    der Cue, der zur Reihenfolge der Marker passt: die kleinste Nummer über dem Cue des Markers davor. Die Kopie
+    verliert beim nächsten Sync die erste Zeile ihrer Notiz und bleibt sonst unverändert; ein Hinweis nennt sie.
+    Bis 4.10.0 galt die Kopie mit der höheren Nummer: Der Timecode feuerte dann z. B. Cue 25 statt Cue 14.
 - Cues werden per Lua angelegt, nicht per `Store`. Ein gefüllter Programmer wird also nie in einen Cue gespeichert.
 - Neue Sequenzen werden ebenfalls nur per Lua leer angelegt, nie per `Store`. Klappt das nicht, gibt es einen Hinweis.
   Eine Bump-Sequenz heißt „Note - Projekt“ mit dem Notennamen aus dem Skript (Reaper-Notenname, z. B.
@@ -299,7 +303,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (968 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
+- Unit-Tests: `lua tests/run.lua` (979 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
   allein). Ein Test soll bei einer Regression scheitern und nur dann: geprüft werden Fakten (Werte in MA, Zahl der
   Schreibvorgänge, Nummern und IDs in Hinweisen), nicht Sätze oder interne Notizen.
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Ziele aus der
@@ -381,6 +385,10 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Unpress Goto Cue 2; Token in MA auf Top/Go+ geändert: Abfrage meldet „drift“, Sync überschreibt nicht, verschobene
   Noten behalten Top/Go+; `force_bumps` schreibt; Änderung in Reaper wird geschrieben; Tasten Swap, Go-, Black, Pause,
   Kill gesetzt.
+- onPC 2.5.1.1 (Test-Show ReaperSyncOwnerTest, Sequenz 950, Timecode 97) kopierte Cues: `Copy Sequence 950 Cue 2 At
+  … Cue 25` kopiert die Notiz `RS:{B}` mit (ebenso `RS:{B}+F` des Follow-Cues). Plugin 4.10.1: Marker behalten Cue 1,
+  2, 2.1 und 3, Events zeigen auf sie, die Kopien 1.5, 25 und 26 verlieren nur die Verknüpfung, der nächste Sync ist
+  ohne Hinweis.
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt

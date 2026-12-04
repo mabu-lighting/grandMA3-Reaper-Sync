@@ -17,7 +17,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.10.0"
+local VERSION = "4.10.1"
 
 local socket_ok, socket = pcall(require, "socket")
 local json_ok, json = pcall(require, "json")
@@ -1201,24 +1201,79 @@ local function set_cue_times(seq, jobs, force, rep)
   return drifted
 end
 
--- Cues der Main-Sequenz je Marker-ID (PROTOCOL: times). Grundlage für Cue-Spalte und Abgleich in Reaper.
-local function cue_facts(seq)
-  local out = {}
+-- Verknüpfte Cues der Main-Sequenz: main_of[Marker-ID], follow_of[Marker-ID] = {c=Cue, link=cue_link, no=Nummer}.
+-- Kopiert man in MA einen Cue, kopiert MA seine Notiz mit: dann tragen mehrere Cues dieselbe Verknüpfung. Es gilt
+-- der Cue, der zur Reihenfolge passt: je Marker in order (Marker-IDs nach Zeit) die kleinste Nummer über dem Cue
+-- des Markers davor, sonst und ohne order die kleinste. Die anderen stehen in copies: {c, link, no, keep=gültiger}.
+local function linked_cues(seq, order)
+  local found = {}
   for _, c in ipairs(children_of(seq, "Cue")) do
-    local link = cue_no(c) and cue_link(c)
+    local no = cue_no(c)
+    local link = no and cue_link(c)
     if link then
-      local e = out[link.id] or {}
-      if link.follow then
-        e.fn = fmt_num(cue_no(c))
-      else
-        local fn = e.fn
-        e = cue_entry(c, link)
-        e.fn = fn
-      end
-      out[link.id] = e
+      local key = link.id .. (link.follow and FOLLOW_SUFFIX or "")
+      found[key] = found[key] or {}
+      table.insert(found[key], { c = c, link = link, no = no })
     end
   end
+  for _, list in pairs(found) do table.sort(list, function(a, b) return a.no < b.no end) end
+  local chosen = {}
+  local function pick(key, above)
+    local list = found[key]
+    if not list then return nil end
+    local best = list[1]
+    for _, x in ipairs(list) do
+      if x.no > above + 1e-9 then best = x; break end
+    end
+    chosen[key] = best
+    return best
+  end
+  local prev = 0
+  for _, id in ipairs(order or {}) do
+    local m = pick(id, prev)
+    if m then prev = math.max(prev, m.no) end
+    local f = pick(id .. FOLLOW_SUFFIX, m and m.no or prev)
+    if f then prev = math.max(prev, f.no) end
+  end
+  local main_of, follow_of, copies = {}, {}, {}
+  for key, list in pairs(found) do
+    local keep = chosen[key] or list[1]
+    local into = keep.link.follow and follow_of or main_of
+    into[keep.link.id] = keep
+    for _, x in ipairs(list) do
+      if x ~= keep then x.keep = keep; copies[#copies + 1] = x end
+    end
+  end
+  table.sort(copies, function(a, b) return a.no < b.no end)
+  return main_of, follow_of, copies
+end
+
+-- Cues der Main-Sequenz je Marker-ID (PROTOCOL: times). Grundlage für Cue-Spalte und Abgleich in Reaper.
+local function cue_facts(seq)
+  local main_of, follow_of = linked_cues(seq)
+  local out = {}
+  for id, x in pairs(main_of) do out[id] = cue_entry(x.c, x.link) end
+  for id, x in pairs(follow_of) do
+    out[id] = out[id] or {}
+    out[id].fn = fmt_num(x.no)
+  end
   return out
+end
+
+-- Entfernt die Verknüpfung (erste Zeile) aus der Notiz einer Kopie; der Text des Users bleibt.
+local function unlink_copy(x, name_of, rep)
+  local id, follow = x.link.id, x.link.follow
+  local what = "Cue " .. fmt_num(x.no)
+  pcall(function() x.c:Set("Note", (x.link.rest:gsub("^\r?\n", ""))) end)
+  local l = cue_link(x.c) -- eine leere Notiz kann MA als nil liefern
+  if l and l.id == id and not l.follow == not follow then
+    rep.warn(string.format("%s: Notiz ließ sich nicht setzen", what))
+    return false
+  end
+  local name = name_of[id]
+  rep.warn(string.format("%s ist eine Kopie von Cue %s%s und zählt nicht mehr für den Marker", what,
+    fmt_num(x.keep.no), name and string.format(' (Marker "%s")', name) or ""))
+  return true
 end
 
 local function set_follow_trigger(c)
@@ -1234,16 +1289,17 @@ end
 -- force[Marker-ID]: Fade und Delay auch dann schreiben, wenn sie in MA geändert wurden (set_cue_times).
 -- Rückgabe: {cues = {[i] = Cue je Marker}, unfollowed = {[Marker-ID] = Cue-Nummer}, deleted = {Cue-Nummer}, drifted = n}
 local function sync_main_cues(seq, markers, drop, force, rep)
-  local main_of, follow_of, taken, max_no = {}, {}, {}, 0
+  local taken, max_no, order, name_of = {}, 0, {}, {}
   for _, c in ipairs(children_of(seq, "Cue")) do
     local n = cue_no(c)
     if n then
       taken[milli(n)] = true
       if n > max_no then max_no = n end
-      local link = cue_link(c)
-      if link then (link.follow and follow_of or main_of)[link.id] = { c = c, link = link } end
     end
   end
+  for i, m in ipairs(markers) do order[i], name_of[m.id] = m.id, m.name end
+  local main_of, follow_of, copies = linked_cues(seq, order)
+  for _, x in ipairs(copies) do unlink_copy(x, name_of, rep) end
 
   -- name ist schon wie MA ihn speichert (PROTOCOL.ma_name); MA darf Leerraum anders halten
   local function labelled(c, name) return PROTOCOL.ma_name(c.name) == name end

@@ -180,6 +180,44 @@ section("Follow-Cues", function()
   eq(r6.unfollowed and r6.unfollowed["{B}"], "2.1", "nicht gelöschter Follow-Cue weiter gemeldet")
 end)
 
+---------------------------------------------------------------- In MA kopierte Cues tragen die Verknüpfung mit
+section("Kopierte Cues", function()
+  local main = seq(40, "Main")
+  local markers = { { id = "{A}", name = "Intro", t = 0 }, { id = "{B}", name = "Chorus", t = 4, follow = true },
+    { id = "{C}", name = "Outro", t = 8 } }
+  local doc = sync_doc({ tc = { no = 60, name = "T", offset = 0, duration = 20 }, main = { seq = 40, trigger = "Go+", markers = markers }, bumps = {} })
+  P.apply(doc)
+  eq(cues_of(main), "1:Intro 2:Chorus 2.1:++Chorus 3:Outro", "Ausgang: Cues 1, 2, 2.1, 3")
+  -- Kopien wie "Copy Cue x At y": Notiz und Name kommen mit
+  local function copy(no, at)
+    local c = user_cue(main, at, cue_at(main, no).name)
+    c.props.Note = cue_at(main, no).props.Note
+    return c
+  end
+  local c25 = copy(2, 25)
+  c25.props.Note = c25.props.Note .. "\nLicht aus"
+  local c15 = copy(3, 1.5)
+  local c26 = copy(2.1, 26)
+  local q = P.times_reply({ id = "q1", seq = 40 })
+  check(q.cues["{B}"].n == "2" and q.cues["{B}"].fn == "2.1" and q.cues["{C}"].n == "1.5",
+    "vor dem Sync: kleinste Nummer je Verknüpfung (Abfrage times)")
+  local r = P.apply(doc)
+  eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
+  local cues = r.times.cues
+  eq(cues["{A}"].n .. " " .. cues["{B}"].n .. " " .. cues["{B}"].fn .. " " .. cues["{C}"].n, "1 2 2.1 3",
+    "jeder Marker behält den Cue, der zur Reihenfolge passt")
+  local evs = events_of(track_for(MA.tcs[60], main))
+  check(evs[2].props.CueDestination == cue_at(main, 2) and evs[3].props.CueDestination == cue_at(main, 3),
+    "Events zeigen auf die Originale, nicht auf Cue 25 und 1.5")
+  eq(c25.props.Note, "Licht aus", "Kopie 25: Verknüpfung entfernt, Text des Users bleibt")
+  check(c15.props.Note == "" and c26.props.Note == "", "Kopien 1.5 und 26 ohne Verknüpfung")
+  check(has_warning(r, "Cue 25", "Cue 2", "Chorus") and has_warning(r, "Cue 1.5", "Cue 3", "Outro")
+    and has_warning(r, "Cue 26", "Cue 2.1"), "Hinweis je Kopie: Nummer, Original und Marker")
+  eq(cues_of(main), "1:Intro 1.5:Outro 2:Chorus 2.1:++Chorus 3:Outro 25:Chorus 26:++Chorus", "keine Cues gelöscht oder umbenannt")
+  r = P.apply(doc)
+  eq(#r.warnings, 0, "nächster Sync ohne Hinweis")
+end)
+
 section("Follow-Cues: freie Nummer", function()
   local function setup(seq_no, tc_no)
     local s = seq(seq_no, "Main")
