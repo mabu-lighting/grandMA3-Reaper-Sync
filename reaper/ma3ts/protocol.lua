@@ -127,10 +127,14 @@ end
 --[[
  Cue-Zeiten der Main-Cues. Marker im Dokument tragen fade/delay in Sekunden (nil: Reaper verwaltet die Zeit nicht).
  MA meldet die Cues je Marker-ID (Nachricht "times" und Ergebnis eines Syncs):
-   { n = "4" (Cue), fn = "4.1" (Follow-Cue) | nil, f = {i=, o=}, d = {i=, o=}, b = {f=, d=} | nil }
+   { n = "4" (Cue), fn = "4.1" (Follow-Cue) | nil, f = {i=, o=}, d = {i=, o=}, b = {f=, d=} | nil,
+     g = GUID des Cues | nil, fg = GUID des Follow-Cues | nil }
  i/o = In/Out: Sekunden, "CueTiming" (Out folgt In) oder der Name eines Timing-Masters.
  b = die Zeiten, die das Plugin zuletzt geschrieben hat (Cue-Notiz). Daraus erkennen beide Seiten gleich, wer eine
  Zeit geändert hat (time_state).
+ g/fg: GUID (guid_ok) des Cues und Follow-Cues, nur wenn die Cue-Notiz sie bestätigt. Reaper merkt sie sich und sendet
+ sie mit dem Marker zurück (Dokument: markers[i].g/fg). Das Plugin findet den Cue dann über die GUID, auch wenn in MA
+ ein anderer Cue auf ihn kopiert wurde (die Notiz ist dann überschrieben, die GUID bleibt).
  Weitere Felder im Ergebnis eines Syncs (result):
    unfollowed = { [Marker-ID] = "4.1" (Cue-Nummer) } | nil: Follow-Cues, deren Marker kein "++" mehr hat.
      Sie bleiben in MA stehen; Reaper fragt nach (drop_follow im Dokument löscht sie).
@@ -520,7 +524,8 @@ end
 --   v = VERSION, project = { id=, name= }, tag = "Opening" | nil,
 --   tc = { no=, name=, offset=sek, duration=sek, slot=SLOTS | nil, slot_offset=sek | nil },
 --   main = { seq=, name=, trigger=MAIN_TRIGGERS,
---            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
+--            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil, g=GUID|nil, fg=GUID|nil}, ... } }
+--          | nil,
 --   bumps = { {seq=, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1|0, "60p", cue?}, ... }}, ... },
 --   takeover = true | nil,      -- Ziele trotz anderem Besitzer übernehmen
 --   force_names = true | nil,   -- alle Namen neu setzen, auch von Hand vergebene
@@ -535,6 +540,9 @@ end
 -- bumps[i].note: Notenname allein, nur für Shows von vor 3.0 (Migration, siehe Plugin).
 -- Timecode und Sequenzen heißen nach dem Projekt ("Opening", "Main - Opening", "Clap - Opening").
 ---------------------------------------------------------------------------
+
+-- GUID eines Cues wie in der Cue-Notiz: 32 Hex-Zeichen (MA zeigt "5E 8C 20 A0 …")
+function M.guid_ok(v) return type(v) == "string" and #v == 32 and v:match("^%x+$") ~= nil end
 
 function M.pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
 local pool_no = M.pool_no
@@ -568,6 +576,7 @@ function M.check_doc(doc)
     for _, m in ipairs(mn.markers or {}) do
       if type(m.id) ~= "string" or m.id == "" then return "Marker ohne ID" end
       if not time_ok(m.t) then return "Ungültige Marker-Zeit" end
+      if (m.g ~= nil and not M.guid_ok(m.g)) or (m.fg ~= nil and not M.guid_ok(m.fg)) then return "Ungültige Cue-GUID" end
       for _, tk in ipairs(M.TIMES) do
         if m[tk.key] ~= nil and not time_ok(m[tk.key]) then return "Ungültige " .. tk.label .. "-Zeit" end
       end

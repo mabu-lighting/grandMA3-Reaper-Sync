@@ -33,6 +33,7 @@ function M.defaults()
     tc_offset_mode = "keep", -- keep | start (TC-Start aus Reaper) | custom
     tc_offset_custom = "00:00:00:00",
     keep_follow = {},     -- [Marker-ID] = true: Follow-Cue in MA behalten, obwohl der Marker kein "++" mehr hat
+    cue_guids = {},       -- [Marker-ID] = {c = GUID des Cues, f = GUID des Follow-Cues | nil}, von MA gemeldet (times)
     exec_page = nil,      -- Page in MA für Main (2xx, protocol.MAIN_HEIGHT hoch) und Bumps (ab 1xx); nil = Executors nicht anfassen
     exec_wing = 1,        -- 1..protocol.WINGS (protocol.exec_plan)
     exec_auto = false,    -- true: bei jedem Sync zuweisen; false: nur mit "Sync + Executors"

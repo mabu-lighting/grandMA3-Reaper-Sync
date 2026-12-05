@@ -149,6 +149,10 @@ function M.analyze(S)
   local notes, pitches = collect_notes(S)
   local fade = S.main.fade_unit ~= "keep" and core.time_spec(S.main.fade, S.main.fade_unit) or nil
   local markers = core.prepare_markers(collect_markers(S), { time0 = time0, tempo = tempo_at, fade = fade })
+  for _, m in ipairs(markers) do
+    local g = S.cue_guids[m.id]
+    if g then m.g, m.fg = g.c, g.f end
+  end
   local mapping = {}
   for pi, b in pairs(S.bumps) do
     local m = {}

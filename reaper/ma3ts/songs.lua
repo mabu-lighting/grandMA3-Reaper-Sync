@@ -118,6 +118,21 @@ function M:rename_all() send(self, { force_names = true }) end
 -- Executors zuweisen, auch ohne S.exec_auto
 function M:sync_executors() send(self, { exec = self.R.exec }) end
 
+-- GUIDs der Cues je Marker aus der Meldung von MA merken (S.cue_guids, protocol.lua: TIMES g/fg). Nur Marker des
+-- Projekts; fehlt g in der Meldung, bleibt der gemerkte Wert. Gibt true zurück, wenn sich etwas geändert hat.
+local function learn_guids(self, cues)
+  local old, new, changed = self.S.cue_guids, {}, false
+  for _, m in ipairs(self.R.markers) do
+    local e, o = cues[m.id], old[m.id]
+    local n = (e and e.g) and { c = e.g, f = e.fg } or o
+    new[m.id] = n
+    if (n and n.c) ~= (o and o.c) or (n and n.f) ~= (o and o.f) then changed = true end
+  end
+  for id in pairs(old) do if new[id] == nil then changed = true end end
+  if changed then self.S.cue_guids = new end
+  return changed
+end
+
 -- Hat MA das Dokument abgelehnt, sendet Live es erst nach einer Änderung wieder (sonst jede Sekunde dieselbe
 -- Ablehnung); ohne Antwort von MA sendet Live es erneut. Ein Konflikt schaltet Live aus.
 function M:on_result(res)
@@ -135,6 +150,13 @@ function M:on_result(res)
   self.result = res
   if res.times then self.times = res.times end
   if res.timeout then self.last_sig = nil end
+  -- Neue GUIDs ändern das Dokument; was MA gerade bestätigt hat, gilt trotzdem als gesendet
+  if res.ok and res.times and res.times.cues and learn_guids(self, res.times.cues) then
+    local current = self:is_current()
+    self:save()
+    analyze(self)
+    if current then self.last_sig = self.R.sig end
+  end
   -- "Behalten" gilt, solange MA den Follow-Cue als verwaist meldet (danach fragt Reaper wieder)
   if res.ok and next(self.S.keep_follow) then
     local uf, cleared = res.unfollowed or {}, false

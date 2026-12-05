@@ -17,7 +17,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.10.1"
+local VERSION = "4.10.3"
 
 local socket_ok, socket = pcall(require, "socket")
 local json_ok, json = pcall(require, "json")
@@ -153,10 +153,14 @@ end
 --[[
  Cue-Zeiten der Main-Cues. Marker im Dokument tragen fade/delay in Sekunden (nil: Reaper verwaltet die Zeit nicht).
  MA meldet die Cues je Marker-ID (Nachricht "times" und Ergebnis eines Syncs):
-   { n = "4" (Cue), fn = "4.1" (Follow-Cue) | nil, f = {i=, o=}, d = {i=, o=}, b = {f=, d=} | nil }
+   { n = "4" (Cue), fn = "4.1" (Follow-Cue) | nil, f = {i=, o=}, d = {i=, o=}, b = {f=, d=} | nil,
+     g = GUID des Cues | nil, fg = GUID des Follow-Cues | nil }
  i/o = In/Out: Sekunden, "CueTiming" (Out folgt In) oder der Name eines Timing-Masters.
  b = die Zeiten, die das Plugin zuletzt geschrieben hat (Cue-Notiz). Daraus erkennen beide Seiten gleich, wer eine
  Zeit geändert hat (time_state).
+ g/fg: GUID (guid_ok) des Cues und Follow-Cues, nur wenn die Cue-Notiz sie bestätigt. Reaper merkt sie sich und sendet
+ sie mit dem Marker zurück (Dokument: markers[i].g/fg). Das Plugin findet den Cue dann über die GUID, auch wenn in MA
+ ein anderer Cue auf ihn kopiert wurde (die Notiz ist dann überschrieben, die GUID bleibt).
  Weitere Felder im Ergebnis eines Syncs (result):
    unfollowed = { [Marker-ID] = "4.1" (Cue-Nummer) } | nil: Follow-Cues, deren Marker kein "++" mehr hat.
      Sie bleiben in MA stehen; Reaper fragt nach (drop_follow im Dokument löscht sie).
@@ -546,7 +550,8 @@ end
 --   v = VERSION, project = { id=, name= }, tag = "Opening" | nil,
 --   tc = { no=, name=, offset=sek, duration=sek, slot=SLOTS | nil, slot_offset=sek | nil },
 --   main = { seq=, name=, trigger=MAIN_TRIGGERS,
---            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil}, ... } } | nil,
+--            markers={ {id=, name=, t=, follow=true|nil, fade=sek|nil, delay=sek|nil, g=GUID|nil, fg=GUID|nil}, ... } }
+--          | nil,
 --   bumps = { {seq=, name="Clap - Opening"|nil, note="Clap"|nil, key="Temp", ev={ {t, "Top", 1|0, "60p", cue?}, ... }}, ... },
 --   takeover = true | nil,      -- Ziele trotz anderem Besitzer übernehmen
 --   force_names = true | nil,   -- alle Namen neu setzen, auch von Hand vergebene
@@ -561,6 +566,9 @@ end
 -- bumps[i].note: Notenname allein, nur für Shows von vor 3.0 (Migration, siehe Plugin).
 -- Timecode und Sequenzen heißen nach dem Projekt ("Opening", "Main - Opening", "Clap - Opening").
 ---------------------------------------------------------------------------
+
+-- GUID eines Cues wie in der Cue-Notiz: 32 Hex-Zeichen (MA zeigt "5E 8C 20 A0 …")
+function M.guid_ok(v) return type(v) == "string" and #v == 32 and v:match("^%x+$") ~= nil end
 
 function M.pool_no(v) return type(v) == "number" and v == math.floor(v) and v >= 1 and v <= M.MAX_POOL end
 local pool_no = M.pool_no
@@ -594,6 +602,7 @@ function M.check_doc(doc)
     for _, m in ipairs(mn.markers or {}) do
       if type(m.id) ~= "string" or m.id == "" then return "Marker ohne ID" end
       if not time_ok(m.t) then return "Ungültige Marker-Zeit" end
+      if (m.g ~= nil and not M.guid_ok(m.g)) or (m.fg ~= nil and not M.guid_ok(m.fg)) then return "Ungültige Cue-GUID" end
       for _, tk in ipairs(M.TIMES) do
         if m[tk.key] ~= nil and not time_ok(m[tk.key]) then return "Ungültige " .. tk.label .. "-Zeit" end
       end
@@ -1048,14 +1057,25 @@ end
 -- Zahl ohne überflüssige Nullen: 4 → "4", 4.1 → "4.1", 1.5 → "1.5" (Cue-Nummern und Sekunden in MA-Befehlen)
 local function fmt_num(n) return (string.format("%.3f", n):gsub("0+$", ""):gsub("%.$", "")) end
 
--- Die erste Zeile der Cue-Notiz "RS:<Marker-ID>[ F<Fade>][ D<Delay>]" verknüpft einen Main-Cue mit seinem Marker und
--- hält die zuletzt geschriebenen Zeiten (PROTOCOL.time_state); der Follow-Cue trägt "RS:<Marker-ID>+F".
+-- Die erste Zeile der Cue-Notiz "RS:<Marker-ID>[ G<GUID>][ F<Fade>][ D<Delay>]" verknüpft einen Main-Cue mit seinem
+-- Marker, nennt die GUID des Cues (cue_guid) und hält die zuletzt geschriebenen Zeiten (PROTOCOL.time_state); der
+-- Follow-Cue trägt "RS:<Marker-ID>+F[ G<GUID>]". Eine Kopie des Cues trägt dieselbe Zeile, hat aber eine andere GUID.
 -- Alles nach der ersten Zeile ist Text des Users. Das Plugin liest ihn nicht und schreibt ihn unverändert zurück.
--- Link: {id=Marker-ID, follow=true|nil, base={[tk.short]=Sekunden}, rest=Text ab dem ersten Zeilenende}
+-- Link: {id=Marker-ID, follow=true|nil, guid=Hex|nil, base={[tk.short]=Sekunden}, rest=Text ab dem ersten Zeilenende}
 -- (tk aus PROTOCOL.TIMES)
 local FOLLOW_SUFFIX = "+F"
 
 local function new_link(id, follow) return { id = id, follow = follow or nil, base = {}, rest = "" } end
+
+-- GUID eines Cues: die seines Cue-Teils 0, als 32 Hex-Zeichen, oder nil. Gemessen in onPC 2.5.1.1: Get("Guid") liefert
+-- nil, mit Enums.Roles.Display "5E 8C 20 A0 …" (wie im Export); Copy Cue gibt der Kopie eine neue GUID, Move behält sie.
+local function cue_guid(c)
+  local ok, v = pcall(function() return c:Ptr(1):Get("Guid", Enums.Roles.Display) end)
+  if not ok or type(v) ~= "string" then return nil end
+  local hex = v:gsub("%s", ""):upper()
+  if #hex == 32 and hex:match("^%x+$") then return hex end
+  return nil
+end
 
 -- Link aus einem Notiztext oder nil. Nur die erste Zeile zählt.
 local function link_in(note)
@@ -1065,6 +1085,7 @@ local function link_in(note)
   if not key then return nil end
   local follow = key:sub(-#FOLLOW_SUFFIX) == FOLLOW_SUFFIX
   local link = new_link(follow and key:sub(1, -#FOLLOW_SUFFIX - 1) or key, follow)
+  link.guid = head:match(" G(%x+)")
   for _, tk in ipairs(PROTOCOL.TIMES) do link.base[tk.short] = tonumber(head:match(" " .. tk.short:upper() .. "([%d%.]+)")) end
   link.rest = note:sub(#head + 1)
   return link
@@ -1074,6 +1095,7 @@ local function cue_link(c) return link_in(get_prop(c, "Note")) end
 
 local function link_note(link)
   local parts = { CUE_PREFIX .. link.id .. (link.follow and FOLLOW_SUFFIX or "") }
+  if link.guid then parts[#parts + 1] = "G" .. link.guid end
   for _, tk in ipairs(PROTOCOL.TIMES) do
     local v = link.base[tk.short]
     if v then parts[#parts + 1] = tk.short:upper() .. fmt_num(v) end
@@ -1083,7 +1105,7 @@ end
 
 -- Trägt die Notiz got denselben Link (Marker, Follow, zuletzt geschriebene Zeiten auf ms)?
 local function same_link(got, link)
-  if not (got and got.id == link.id and not got.follow == not link.follow) then return false end
+  if not (got and got.id == link.id and not got.follow == not link.follow and got.guid == link.guid) then return false end
   for _, tk in ipairs(PROTOCOL.TIMES) do
     local a, b = got.base[tk.short], link.base[tk.short]
     if (a == nil) ~= (b == nil) or (a and milli(a) ~= milli(b)) then return false end
@@ -1201,26 +1223,61 @@ local function set_cue_times(seq, jobs, force, rep)
   return drifted
 end
 
--- Verknüpfte Cues der Main-Sequenz: main_of[Marker-ID], follow_of[Marker-ID] = {c=Cue, link=cue_link, no=Nummer}.
--- Kopiert man in MA einen Cue, kopiert MA seine Notiz mit: dann tragen mehrere Cues dieselbe Verknüpfung. Es gilt
--- der Cue, der zur Reihenfolge passt: je Marker in order (Marker-IDs nach Zeit) die kleinste Nummer über dem Cue
--- des Markers davor, sonst und ohne order die kleinste. Die anderen stehen in copies: {c, link, no, keep=gültiger}.
-local function linked_cues(seq, order)
-  local found = {}
+-- Verknüpfte Cues der Main-Sequenz: main_of[Marker-ID], follow_of[Marker-ID] = {c=Cue, link=, no=, guid=, verified=}.
+-- want[Schlüssel] = GUID: der Cue, den Reaper für den Marker kennt (Schlüssel = Marker-ID, Follow-Cue: ID .. "+F").
+-- Gibt es ihn, gilt er, was auch in seiner Notiz steht: Kopiert man in MA einen Cue auf einen vorhandenen, überschreibt
+-- MA dessen Notiz, die GUID bleibt.
+-- Sonst zählt die Notiz. Kopiert man in MA einen Cue, kopiert MA seine Notiz mit: dann tragen mehrere Cues dieselbe
+-- Verknüpfung. Es gilt der Cue, dessen eigene GUID in der Notiz steht (verified). Hat keiner sie (Notiz von vor 4.10.2,
+-- GUID nicht lesbar), gilt der Cue, der zur Reihenfolge passt: je Marker in order (Marker-IDs nach Zeit) die kleinste
+-- Nummer über dem Cue des Markers davor, sonst und ohne order die kleinste.
+-- Andere Cues mit derselben Verknüpfung stehen in copies: {c, link, no, keep=gültiger}.
+-- Der gültige Cue bekommt seine GUID in link.guid; set_link schreibt sie in die Notiz.
+local function linked_cues(seq, order, want)
+  local all, by_guid = {}, {}
   for _, c in ipairs(children_of(seq, "Cue")) do
     local no = cue_no(c)
-    local link = no and cue_link(c)
-    if link then
-      local key = link.id .. (link.follow and FOLLOW_SUFFIX or "")
-      found[key] = found[key] or {}
-      table.insert(found[key], { c = c, link = link, no = no })
+    if no then
+      local x = { c = c, no = no, guid = cue_guid(c), link = cue_link(c) }
+      all[#all + 1] = x
+      if x.guid then by_guid[x.guid] = x end
     end
   end
+  local chosen, pinned = {}, {}
+  for key, g in pairs(want or {}) do
+    local x = by_guid[g]
+    if x and not pinned[x] then
+      local follow = key:sub(-#FOLLOW_SUFFIX) == FOLLOW_SUFFIX
+      local id = follow and key:sub(1, -#FOLLOW_SUFFIX - 1) or key
+      local l = x.link
+      if not (l and l.id == id and not l.follow == not follow) then
+        local note = get_prop(x.c, "Note")
+        local rest = l and l.rest or ((type(note) == "string" and note ~= "") and ("\n" .. note) or "")
+        x.link = new_link(id, follow)
+        x.link.rest = rest
+      end
+      chosen[key], pinned[x] = x, true
+    end
+  end
+  local found = {}
+  for _, x in ipairs(all) do
+    if x.link and not pinned[x] then
+      local key = x.link.id .. (x.link.follow and FOLLOW_SUFFIX or "")
+      found[key] = found[key] or {}
+      table.insert(found[key], x)
+    end
+  end
+  for key, x in pairs(chosen) do found[key] = found[key] or {}; table.insert(found[key], x) end
   for _, list in pairs(found) do table.sort(list, function(a, b) return a.no < b.no end) end
-  local chosen = {}
+  for key, list in pairs(found) do
+    for _, x in ipairs(list) do
+      if not chosen[key] and x.guid and x.link.guid == x.guid then chosen[key] = x; break end
+    end
+  end
   local function pick(key, above)
     local list = found[key]
     if not list then return nil end
+    if chosen[key] then return chosen[key] end
     local best = list[1]
     for _, x in ipairs(list) do
       if x.no > above + 1e-9 then best = x; break end
@@ -1238,6 +1295,8 @@ local function linked_cues(seq, order)
   local main_of, follow_of, copies = {}, {}, {}
   for key, list in pairs(found) do
     local keep = chosen[key] or list[1]
+    keep.verified = keep.guid ~= nil and keep.link.guid == keep.guid
+    keep.link.guid = keep.guid
     local into = keep.link.follow and follow_of or main_of
     into[keep.link.id] = keep
     for _, x in ipairs(list) do
@@ -1249,18 +1308,23 @@ local function linked_cues(seq, order)
 end
 
 -- Cues der Main-Sequenz je Marker-ID (PROTOCOL: times). Grundlage für Cue-Spalte und Abgleich in Reaper.
+-- g/fg (GUID von Cue und Follow-Cue) nur, wenn die Notiz die eigene GUID des Cues trägt: Reaper merkt sie sich.
 local function cue_facts(seq)
   local main_of, follow_of = linked_cues(seq)
   local out = {}
-  for id, x in pairs(main_of) do out[id] = cue_entry(x.c, x.link) end
+  for id, x in pairs(main_of) do
+    out[id] = cue_entry(x.c, x.link)
+    out[id].g = x.verified and x.guid or nil
+  end
   for id, x in pairs(follow_of) do
     out[id] = out[id] or {}
-    out[id].fn = fmt_num(x.no)
+    out[id].fn, out[id].fg = fmt_num(x.no), x.verified and x.guid or nil
   end
   return out
 end
 
--- Entfernt die Verknüpfung (erste Zeile) aus der Notiz einer Kopie; der Text des Users bleibt.
+-- Entfernt die Verknüpfung (erste Zeile) aus der Notiz eines Cues, der nicht (mehr) zum Marker gehört; der Text des
+-- Users bleibt.
 local function unlink_copy(x, name_of, rep)
   local id, follow = x.link.id, x.link.follow
   local what = "Cue " .. fmt_num(x.no)
@@ -1271,8 +1335,8 @@ local function unlink_copy(x, name_of, rep)
     return false
   end
   local name = name_of[id]
-  rep.warn(string.format("%s ist eine Kopie von Cue %s%s und zählt nicht mehr für den Marker", what,
-    fmt_num(x.keep.no), name and string.format(' (Marker "%s")', name) or ""))
+  rep.warn(string.format("%s trug die Verknüpfung %s; dazu gehört Cue %s. Verknüpfung entfernt", what,
+    name and string.format('von Marker "%s"', name) or "eines Markers", fmt_num(x.keep.no)))
   return true
 end
 
@@ -1297,8 +1361,12 @@ local function sync_main_cues(seq, markers, drop, force, rep)
       if n > max_no then max_no = n end
     end
   end
-  for i, m in ipairs(markers) do order[i], name_of[m.id] = m.id, m.name end
-  local main_of, follow_of, copies = linked_cues(seq, order)
+  local want = {}
+  for i, m in ipairs(markers) do
+    order[i], name_of[m.id] = m.id, m.name
+    want[m.id], want[m.id .. FOLLOW_SUFFIX] = m.g, m.fg
+  end
+  local main_of, follow_of, copies = linked_cues(seq, order, want)
   for _, x in ipairs(copies) do unlink_copy(x, name_of, rep) end
 
   -- name ist schon wie MA ihn speichert (PROTOCOL.ma_name); MA darf Leerraum anders halten
@@ -1322,8 +1390,11 @@ local function sync_main_cues(seq, markers, drop, force, rep)
     end
     taken[milli(got)] = true
     if got > max_no then max_no = got end
-    set_link(c, link, rep)
+    -- Gemessen in onPC 2.5.1.1: Der Cue-Teil eines eben angelegten Cues ist erst nach dem nächsten Befehl (Cmd)
+    -- ein fertiges Objekt. Darum erst benennen (Cmd Label), dann die GUID lesen.
     label(c, name)
+    link.guid = cue_guid(c)
+    set_link(c, link, rep)
     return { c = c, link = link }
   end
   local function next_cue_after(no)
@@ -1382,6 +1453,7 @@ local function sync_main_cues(seq, markers, drop, force, rep)
       local fname = "++" .. name
       if f then
         if not labelled(f.c, fname) then label(f.c, fname) end
+        set_link(f.c, f.link, rep)
       else
         local fno = follow_number(cue_no(c), next_cue_after(cue_no(c)), taken)
         if fno then
@@ -1398,6 +1470,7 @@ local function sync_main_cues(seq, markers, drop, force, rep)
         prev = math.max(prev, cue_no(f.c))
       end
     elseif f then
+      set_link(f.c, f.link, rep)
       out.unfollowed[m.id] = fmt_num(cue_no(f.c))
     end
   end

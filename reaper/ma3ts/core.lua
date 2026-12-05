@@ -315,7 +315,7 @@ function M.make_doc(info, markers, bumps)
     doc.main = { seq = info.main_seq, name = M.main_name(info.project_name),
       trigger = info.main_trigger or protocol.MAIN_TRIGGERS[1], markers = {} }
     for i, m in ipairs(markers) do
-      local dm = { id = m.id, name = m.name, t = m.t, follow = m.follow }
+      local dm = { id = m.id, name = m.name, t = m.t, follow = m.follow, g = m.g, fg = m.fg }
       for _, tk in ipairs(protocol.TIMES) do dm[tk.key] = m[tk.key] end
       doc.main.markers[i] = dm
     end

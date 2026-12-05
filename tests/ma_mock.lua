@@ -11,6 +11,12 @@ package.preload["json"] = function() return json end
 
 local MA = {}
 local uid = 0
+-- GUIDs wie MA sie anzeigt: 16 Bytes, hexadezimal mit Leerzeichen; jede neu
+local guids = 0
+local function new_guid()
+  guids = guids + 1
+  return string.format("5E 8C 20 A0 00 00 00 00 00 00 00 00 %02X %02X %02X %02X", guids >> 24 & 255, guids >> 16 & 255, guids >> 8 & 255, guids & 255)
+end
 local function wrote(op, o, text) MA.log[#MA.log + 1] = { op = op, obj = o, text = text } end
 
 -- Tokens im Timecode, gemessen in onPC 2.5.1.1: Get("Token") liefert die Nummer, mit Enums.Roles.Display den Namen.
@@ -43,6 +49,10 @@ local function obj(class, name, parent)
     if self.class ~= "Track" then table.remove(self.kids, i) end -- wie MA: TimeRange nicht löschbar
   end
   function o:Get(k, role)
+    -- wie MA (onPC 2.5.1.1): Der Cue-Teil eines eben angelegten Cues ist bis zum nächsten Befehl (Cmd) noch kein
+    -- fertiges Objekt (Get fehlt); die GUID liefert Get nur mit Rolle, als "5E 8C 20 A0 …"
+    if self.fresh then error("attempt to call a nil value (method 'Get')") end
+    if self.class == "Part" and k == "Guid" then return role and self.guid or nil end
     if self.class == "CmdEvent" and k == "Token" then
       local name = self.props.Token
       if role == Enums.Roles.Display then return name or "" end
@@ -91,6 +101,8 @@ local function obj(class, name, parent)
     if cls == "Cue" then c.no = ((self.kids[#self.kids] and self.kids[#self.kids].no or 0) // 1000 + 1) * 1000 end
     if cls == "Cue" then -- wie MA: Cue-Teil 0 mit den Cue-Zeiten
       local part = obj("Part", "Part 0", c)
+      part.guid, part.fresh = new_guid(), true
+      MA.fresh[#MA.fresh + 1] = part
       part.props = { CueInFade = 0, CueOutFade = "CueTiming", CueInDelay = 0, CueOutDelay = "CueTiming" } -- Out folgt In
       c.kids[1] = part
     end
@@ -158,7 +170,7 @@ local function reset()
   MA.seqs, MA.tags, MA.lost_fills, MA.busy_sets, MA.locked_cues, MA.locked_times = {}, {}, 0, 0, false, false
   -- Test-Knopf, nicht gemessen: note_store(Text) → gespeicherte Notiz, falls MA Leerraum anders speichert
   MA.note_store = nil
-  MA.log, MA.unknown = {}, {}
+  MA.log, MA.unknown, MA.fresh = {}, {}, {}
   MA.store_prefs = { AutoStop = "No", SwitchOff = "Keep Playbacks" }
   MA.pages = {}
   SOCK.binds, SOCK.inbox, SOCK.sent, SOCK.busy = {}, {}, {}, {}
@@ -298,6 +310,8 @@ local COMMANDS = {
 }
 
 _G.Cmd = function(c)
+  for _, p in ipairs(MA.fresh) do p.fresh = nil end
+  MA.fresh = {}
   for _, h in ipairs(COMMANDS) do
     local m = { c:match(h[1]) }
     if m[1] then wrote("Cmd", h[2](table.unpack(m)), c); return end
@@ -328,7 +342,7 @@ package.preload["socket"] = function()
 end
 
 
-local M = { MA = MA, obj = obj, reset = reset, SOCK = SOCK }
+local M = { MA = MA, obj = obj, reset = reset, SOCK = SOCK, new_guid = new_guid }
 
 -- Zahl der Schreibvorgänge an MA, während fn läuft; filter(Eintrag) wählt aus (on, inside)
 function M.writes(fn, filter)

@@ -42,9 +42,13 @@ local function cue_at(s, no)
   for _, c in ipairs(s.kids) do if c.no == math.floor(tonumber(no) * 1000 + 0.5) then return c end end
 end
 
--- Eigener Cue des Users, an der richtigen Stelle der Sequenz
+-- " G<GUID>" in der Cue-Notiz: die GUID des Cue-Teils ohne Leerzeichen
+local function G(c) return " G" .. (c.kids[1].guid:gsub(" ", "")) end
+
+-- Eigener Cue des Users, an der richtigen Stelle der Sequenz (wie in MA mit Cue-Teil 0 und eigener GUID)
 local function user_cue(s, no, name)
   local c = obj("Cue", name or "eigener Cue", s); c.no = math.floor(no * 1000 + 0.5)
+  local part = obj("Part", "Part 0", c); part.guid = mock.new_guid(); c.kids[1] = part
   local at = #s.kids + 1
   for i, x in ipairs(s.kids) do if x.no and x.no > c.no then at = i; break end end
   table.insert(s.kids, at, c)
@@ -181,41 +185,118 @@ section("Follow-Cues", function()
 end)
 
 ---------------------------------------------------------------- In MA kopierte Cues tragen die Verknüpfung mit
-section("Kopierte Cues", function()
+-- Wie MA (onPC 2.5.1.1): Copy Cue kopiert Name und Notiz, die Kopie bekommt eine neue GUID
+local function copy_cue(main, no, at)
+  local src = cue_at(main, no)
+  local c = user_cue(main, at, src.name)
+  c.props.Note = src.props.Note
+  return c
+end
+
+section("Kopierte Cues: GUID", function()
   local main = seq(40, "Main")
   local markers = { { id = "{A}", name = "Intro", t = 0 }, { id = "{B}", name = "Chorus", t = 4, follow = true },
     { id = "{C}", name = "Outro", t = 8 } }
   local doc = sync_doc({ tc = { no = 60, name = "T", offset = 0, duration = 20 }, main = { seq = 40, trigger = "Go+", markers = markers }, bumps = {} })
   P.apply(doc)
   eq(cues_of(main), "1:Intro 2:Chorus 2.1:++Chorus 3:Outro", "Ausgang: Cues 1, 2, 2.1, 3")
-  -- Kopien wie "Copy Cue x At y": Notiz und Name kommen mit
-  local function copy(no, at)
-    local c = user_cue(main, at, cue_at(main, no).name)
-    c.props.Note = cue_at(main, no).props.Note
-    return c
-  end
-  local c25 = copy(2, 25)
-  c25.props.Note = c25.props.Note .. "\nLicht aus"
-  local c15 = copy(3, 1.5)
-  local c26 = copy(2.1, 26)
+  eq(cue_at(main, 2.1).props.Note, "RS:{B}+F" .. G(cue_at(main, 2.1)), "Follow-Cue: Notiz mit GUID")
+  -- Kopien genau dort, wo die Reihenfolge allein sie wählen würde
+  local c05, c25, c26 = copy_cue(main, 1, 0.5), copy_cue(main, 3, 2.5), copy_cue(main, 2.1, 26)
+  local c30 = copy_cue(main, 2, 30)
+  c30.props.Note = c30.props.Note .. "\nLicht aus"
   local q = P.times_reply({ id = "q1", seq = 40 })
-  check(q.cues["{B}"].n == "2" and q.cues["{B}"].fn == "2.1" and q.cues["{C}"].n == "1.5",
-    "vor dem Sync: kleinste Nummer je Verknüpfung (Abfrage times)")
+  check(q.cues["{A}"].n == "1" and q.cues["{B}"].fn == "2.1" and q.cues["{C}"].n == "3",
+    "Abfrage times vor dem Sync: die GUID entscheidet")
   local r = P.apply(doc)
   eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
   local cues = r.times.cues
   eq(cues["{A}"].n .. " " .. cues["{B}"].n .. " " .. cues["{B}"].fn .. " " .. cues["{C}"].n, "1 2 2.1 3",
-    "jeder Marker behält den Cue, der zur Reihenfolge passt")
+    "Originale bleiben, auch wenn eine Kopie besser in die Reihenfolge passt")
   local evs = events_of(track_for(MA.tcs[60], main))
-  check(evs[2].props.CueDestination == cue_at(main, 2) and evs[3].props.CueDestination == cue_at(main, 3),
-    "Events zeigen auf die Originale, nicht auf Cue 25 und 1.5")
+  check(evs[1].props.CueDestination == cue_at(main, 1) and evs[2].props.CueDestination == cue_at(main, 2)
+    and evs[3].props.CueDestination == cue_at(main, 3), "Events zeigen auf die Originale")
+  check(c05.props.Note == "" and c25.props.Note == "" and c26.props.Note == "", "Kopien ohne Verknüpfung")
+  eq(c30.props.Note, "Licht aus", "Kopie 30: Text des Users bleibt")
+  check(has_warning(r, "Cue 0.5", "Cue 1", "Intro") and has_warning(r, "Cue 2.5", "Cue 3", "Outro")
+    and has_warning(r, "Cue 26", "Cue 2.1") and has_warning(r, "Cue 30", "Cue 2", "Chorus"), "Hinweis je Kopie")
+  eq(cues_of(main), "0.5:Intro 1:Intro 2:Chorus 2.1:++Chorus 2.5:Outro 3:Outro 26:++Chorus 30:Chorus",
+    "keine Cues gelöscht oder umbenannt")
+  eq(#P.apply(doc).warnings, 0, "nächster Sync ohne Hinweis")
+  -- Original gelöscht: die Kopie trägt dann als einzige die Verknüpfung und übernimmt
+  local c40 = copy_cue(main, 3, 40)
+  for i, c in ipairs(main.kids) do if c == cue_at(main, 3) then table.remove(main.kids, i) end end
+  r = P.apply(doc)
+  eq(r.times.cues["{C}"].n, "40", "einzige Kopie übernimmt den Marker")
+  eq(c40.props.Note, "RS:{C}" .. G(c40), "ihre eigene GUID steht in der Notiz")
+  eq(#r.warnings, 0, "ohne Hinweis")
+end)
+
+section("Kopie auf einen vorhandenen Cue: GUID aus Reaper", function()
+  local main = seq(40, "Main")
+  local markers = { { id = "{A}", name = "Intro", t = 0 }, { id = "{B}", name = "Chorus", t = 4, follow = true },
+    { id = "{C}", name = "Outro", t = 8 } }
+  local doc = sync_doc({ tc = { no = 60, name = "T", offset = 0, duration = 20 }, main = { seq = 40, trigger = "Go+", markers = markers }, bumps = {} })
+  local r = P.apply(doc)
+  local cues = r.times.cues
+  check(cues["{A}"].g == G(cue_at(main, 1)):sub(3) and cues["{B}"].fg == G(cue_at(main, 2.1)):sub(3),
+    "Ergebnis meldet die GUIDs von Cue und Follow-Cue")
+  -- Reaper merkt sich die GUIDs und sendet sie mit
+  for _, m in ipairs(markers) do m.g, m.fg = cues[m.id].g, cues[m.id].fg end
+  -- wie MA: Copy Cue 1 At Cue 2 überschreibt Name und Notiz von Cue 2 (die GUID bleibt), ebenso 2 auf 2.1
+  local c1, c2, c21, c3 = cue_at(main, 1), cue_at(main, 2), cue_at(main, 2.1), cue_at(main, 3)
+  c2.name, c2.props.Note = c1.name, c1.props.Note .. "\nvon Cue 1"
+  c21.name, c21.props.Note = c2.name, c1.props.Note
+  c3.props.Note = "nur mein Text" -- Verknüpfung von Hand gelöscht
+  local q = P.times_reply({ id = "q1", seq = 40 })
+  check(q.cues["{A}"].n == "1" and q.cues["{B}"] == nil, "Abfrage times ohne Marker: Cue 2 zählt nicht für Chorus")
+  r = P.apply(doc)
+  eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
+  cues = r.times.cues
+  eq(cues["{A}"].n .. " " .. cues["{B}"].n .. " " .. cues["{B}"].fn .. " " .. cues["{C}"].n, "1 2 2.1 3",
+    "jeder Marker findet seinen Cue über die GUID")
+  eq(cues_of(main), "1:Intro 2:Chorus 2.1:++Chorus 3:Outro", "kein neuer Cue, Namen wieder vom Marker")
+  eq(c2.props.Note, "RS:{B}" .. G(c2) .. "\nvon Cue 1", "Cue 2: Verknüpfung neu, Text dahinter bleibt")
+  eq(c21.props.Note, "RS:{B}+F" .. G(c21), "Follow-Cue 2.1: Verknüpfung neu")
+  eq(c3.props.Note, "RS:{C}" .. G(c3) .. "\nnur mein Text", "Cue 3: Verknüpfung vor den Text des Users")
+  eq(c1.props.Note, "RS:{A}" .. G(c1), "Cue 1 unverändert")
+  local evs = events_of(track_for(MA.tcs[60], main))
+  check(evs[2].props.CueDestination == c2 and evs[3].props.CueDestination == c3, "Events zeigen auf 2 und 3")
+  eq(#r.warnings, 0, "ohne Hinweis")
+  eq(#P.apply(doc).warnings, 0, "nächster Sync ohne Hinweis")
+  -- Ohne GUID aus Reaper (Reaper kennt sie noch nicht): Cue 2 gilt als Kopie von Cue 1, Chorus bekommt einen neuen Cue
+  for _, m in ipairs(markers) do m.g, m.fg = nil, nil end
+  c2.props.Note = c1.props.Note
+  r = P.apply(doc)
+  check(has_warning(r, "Cue 2", "Intro", "Cue 1"), "ohne GUID: Cue 2 als Kopie von Cue 1 gelöst")
+  eq(r.times.cues["{B}"].n, "1.1", "ohne GUID: neuer Cue für Chorus")
+end)
+
+section("Kopierte Cues: Notiz ohne GUID", function()
+  local main = seq(40, "Main")
+  local markers = { { id = "{A}", name = "Intro", t = 0 }, { id = "{B}", name = "Chorus", t = 4, follow = true },
+    { id = "{C}", name = "Outro", t = 8 } }
+  local doc = sync_doc({ tc = { no = 60, name = "T", offset = 0, duration = 20 }, main = { seq = 40, trigger = "Go+", markers = markers }, bumps = {} })
+  P.apply(doc)
+  -- Notizen wie von Plugin 4.10.1 (ohne GUID), danach kopiert
+  for _, c in ipairs(main.kids) do if c.props.Note then c.props.Note = c.props.Note:gsub(" G%x+", "") end end
+  local c25 = copy_cue(main, 2, 25)
+  c25.props.Note = c25.props.Note .. "\nLicht aus"
+  local c15, c26 = copy_cue(main, 3, 1.5), copy_cue(main, 2.1, 26)
+  local q = P.times_reply({ id = "q1", seq = 40 })
+  check(q.cues["{B}"].n == "2" and q.cues["{B}"].fn == "2.1" and q.cues["{C}"].n == "1.5",
+    "vor dem Sync ohne GUID: kleinste Nummer je Verknüpfung (Abfrage times)")
+  local r = P.apply(doc)
+  eq(r.ok, true, "Sync ok: " .. tostring(r.msg))
+  local cues = r.times.cues
+  eq(cues["{A}"].n .. " " .. cues["{B}"].n .. " " .. cues["{B}"].fn .. " " .. cues["{C}"].n, "1 2 2.1 3",
+    "ohne GUID: der Cue, der zur Reihenfolge passt")
   eq(c25.props.Note, "Licht aus", "Kopie 25: Verknüpfung entfernt, Text des Users bleibt")
   check(c15.props.Note == "" and c26.props.Note == "", "Kopien 1.5 und 26 ohne Verknüpfung")
   check(has_warning(r, "Cue 25", "Cue 2", "Chorus") and has_warning(r, "Cue 1.5", "Cue 3", "Outro")
     and has_warning(r, "Cue 26", "Cue 2.1"), "Hinweis je Kopie: Nummer, Original und Marker")
-  eq(cues_of(main), "1:Intro 1.5:Outro 2:Chorus 2.1:++Chorus 3:Outro 25:Chorus 26:++Chorus", "keine Cues gelöscht oder umbenannt")
-  r = P.apply(doc)
-  eq(#r.warnings, 0, "nächster Sync ohne Hinweis")
+  eq(cue_at(main, 2).props.Note, "RS:{B}" .. G(cue_at(main, 2)), "Original bekommt seine GUID")
+  eq(#P.apply(doc).warnings, 0, "nächster Sync ohne Hinweis")
 end)
 
 section("Follow-Cues: freie Nummer", function()
@@ -863,7 +944,8 @@ section("Fade und Delay", function()
   check(c.CueInFade == 2 and c.CueInDelay == 0, "Drop: nur Fade gesetzt")
   eq(part(1).CueInFade, 0, "Intro ohne Zeiten unverändert")
   eq(#r.warnings, 0, "ohne Hinweis")
-  eq(cue_at(main, 2).props.Note, "RS:{B} F1.5 D0.5", "Cue-Notiz im festen Format: Marker-ID und zuletzt geschriebene Zeiten")
+  eq(cue_at(main, 2).props.Note, "RS:{B}" .. G(cue_at(main, 2)) .. " F1.5 D0.5",
+    "Cue-Notiz im festen Format: Marker-ID, GUID des Cues und zuletzt geschriebene Zeiten")
   eq(r.times.cues["{B}"].b.f, 1.5, "Rückmeldung: zuletzt geschriebenes Fade")
   eq(written(1, 2, 3), 0, "gleiche Zeiten: kein Schreibvorgang an den Cues (Live)")
 
@@ -937,32 +1019,35 @@ section("Cue-Notiz: Text des Users", function()
   local a, b = cue_at(main, 1), cue_at(main, 2)
   local user = "\nLicht: Szene D3 prüfen"
 
-  -- Main-Cue ohne Zeiten: Notiz bleibt, wie sie ist; "D3" im Text des Users ist kein Delay
+  -- Notiz von vor 4.10.2 (ohne GUID): die GUID kommt dazu, der Text des Users bleibt
   a.props.Note = "RS:{A}" .. user
   local r
+  eq(notes_written(a, function() r = P.apply(doc) end), 1, "alte Notiz: erste Zeile einmal neu")
+  eq(a.props.Note, "RS:{A}" .. G(a) .. user, "GUID ergänzt, Text des Users unverändert")
+  -- Main-Cue ohne Zeiten: Notiz bleibt, wie sie ist; "D3" im Text des Users ist kein Delay
   eq(notes_written(a, function() r = P.apply(doc) end), 0, "erste Zeile stimmt: Notiz nicht geschrieben")
-  eq(a.props.Note, "RS:{A}" .. user, "Text des Users bleibt unverändert")
+  eq(a.props.Note, "RS:{A}" .. G(a) .. user, "Text des Users bleibt unverändert")
   eq(r.times.cues["{A}"].b, nil, "kein gemerkter Wert aus dem Text des Users")
 
   -- Main-Cue mit Zeiten: gleiche Zeiten (auch anders geschrieben), kein Schreiben
-  b.props.Note = "RS:{B} F1.50 D0.5" .. user
+  b.props.Note = "RS:{B}" .. G(b) .. " F1.50 D0.5" .. user
   eq(notes_written(b, function() r = P.apply(doc) end), 0, "gleiche Zeiten: Notiz nicht geschrieben")
-  eq(b.props.Note, "RS:{B} F1.50 D0.5" .. user, "Text des Users bleibt")
+  eq(b.props.Note, "RS:{B}" .. G(b) .. " F1.50 D0.5" .. user, "Text des Users bleibt")
   eq(r.times.cues["{B}"].b.d, 0.5, "Delay aus der ersten Zeile, nicht aus dem Text")
   eq(protocol.time_action(0.5, r.times.cues["{B}"].d, r.times.cues["{B}"].b.d), "same", "keine Abweichung")
 
   -- neue Zeiten: erste Zeile neu, Text des Users bleibt
   markers[2].fade, markers[2].delay = 2, 1
   r = P.apply(doc)
-  eq(b.props.Note, "RS:{B} F2 D1" .. user, "F/D in der ersten Zeile neu, zweite Zeile unverändert")
+  eq(b.props.Note, "RS:{B}" .. G(b) .. " F2 D1" .. user, "F/D in der ersten Zeile neu, zweite Zeile unverändert")
   eq(r.times.cues["{B}"].b.f, 2, "neues Fade gemerkt")
 
   -- erste Zeile ohne Delay: "D3" im Text gilt nicht als gemerkter Wert, eine neue Zeit aus Reaper ist keine Abweichung
-  b.props.Note = "RS:{B} F2" .. user
+  b.props.Note = "RS:{B}" .. G(b) .. " F2" .. user
   markers[2].delay = 1.5
   r = P.apply(doc)
   eq(b.kids[1].props.CueInDelay, 1.5, "Delay geschrieben statt als Abweichung stehen gelassen")
-  eq(b.props.Note, "RS:{B} F2 D1.5" .. user, "erste Zeile mit Delay, zweite Zeile unverändert")
+  eq(b.props.Note, "RS:{B}" .. G(b) .. " F2 D1.5" .. user, "erste Zeile mit Delay, zweite Zeile unverändert")
 end)
 
 ---------------------------------------------------------------- MA lehnt das Cue-Ziel zuerst ab (Besitz)

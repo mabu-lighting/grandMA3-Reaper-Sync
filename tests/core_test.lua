@@ -65,8 +65,11 @@ do
   eq(m[3].follow, nil, "einzelnes + ist kein Follow")
   eq(m[4].name, "Marker 9", "nur ++ → Marker <Nr> mit Follow")
   eq(m[4].follow, true, "nur ++ → Follow")
+  m[1].g, m[1].fg = string.rep("A", 32), string.rep("B", 32)
   local doc = core.make_doc({ tc_no = 1, main_seq = 5 }, m, {})
   eq(doc.main.markers[1].follow, true, "Follow im Dokument")
+  check(doc.main.markers[1].g == m[1].g and doc.main.markers[1].fg == m[1].fg and doc.main.markers[2].g == nil,
+    "Cue-GUIDs aus Reaper im Dokument")
 end
 
 ---------------------------------------------------------------- Dokument + Pakete

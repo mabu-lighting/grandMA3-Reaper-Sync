@@ -141,6 +141,11 @@ do
       exec = { page = 3, wing = 2 }, drop_follow = { "{A}" }, force_times = { "{A}" }, force_bumps = { "60u" } }
   end
   eq(protocol.check_doc(base()), nil, "vollständiges Dokument angenommen")
+  do
+    local d = base()
+    d.main.markers[1].g, d.main.markers[1].fg = string.rep("5E", 16), string.rep("a0", 16)
+    eq(protocol.check_doc(d), nil, "Marker mit Cue-GUIDs angenommen")
+  end
   local rejected = {
     { "kein Dokument", function() return "x" end },
     { "andere Protokollversion", function(d) d.v = protocol.VERSION - 1 end },
@@ -159,6 +164,9 @@ do
     { "Marker ohne ID", function(d) d.main.markers[1].id = nil end },
     { "negative Fade-Zeit", function(d) d.main.markers[1].fade = -1 end },
     { "Delay NaN", function(d) d.main.markers[1].delay = 0 / 0 end },
+    { "Cue-GUID mit Befehl", function(d) d.main.markers[1].g = "5E8C; Delete Sequence 1" end },
+    { "Cue-GUID zu kurz", function(d) d.main.markers[1].g = "5E8C20A0" end },
+    { "Follow-GUID als Zahl", function(d) d.main.markers[1].fg = 5 end },
     { "Event-Trigger mit Befehl", function(d) d.bumps[1].ev[1][2] = "Top; Delete" end },
     { "negative Event-Zeit", function(d) d.bumps[1].ev[1][1] = -5 end },
     { "unbekannte Taste", function(d) d.bumps[1].key = "Blink" end },

@@ -422,6 +422,44 @@ do
   check(saved.main and saved.main.enabled == true, "fehlende Felder mit Standardwerten ergänzt")
 end
 
+---------------------------------------------------------------- GUIDs der Cues aus MA merken
+do
+  local E = fresh_song()
+  local base_analyze = E.project.analyze
+  E.project.analyze = function(S)
+    local R = base_analyze(S)
+    local g = {}
+    for id, v in pairs(S.cue_guids) do g[#g + 1] = id .. "=" .. v.c .. "/" .. tostring(v.f) end
+    table.sort(g)
+    R.doc.guids = table.concat(g, ",")
+    R.sig = json.encode(R.doc)
+    return R
+  end
+  local A = E.live_a()
+  A.markers = { { id = "{M1}" }, { id = "{M2}" } }
+  E.frame("x")
+  local song = E.song
+  local function answer(res) song:sync(); song:on_result(res) end -- Antwort von MA auf einen Sync
+  local G1, G2, F1 = string.rep("1", 32), string.rep("2", 32), string.rep("F", 32)
+  answer({ ok = true, msg = "ok", times = { seq = 40, cues = {
+    ["{M1}"] = { n = "1", g = G1, fg = F1 }, ["{M2}"] = { n = "2" }, ["{ALT}"] = { n = "9", g = G2 } } } })
+  check(song.S.cue_guids["{M1}"].c == G1 and song.S.cue_guids["{M1}"].f == F1, "GUID von Cue und Follow-Cue gemerkt")
+  eq(song.S.cue_guids["{M2}"], nil, "ohne GUID in der Meldung nichts gemerkt")
+  eq(song.S.cue_guids["{ALT}"], nil, "nur Marker des Projekts")
+  eq(E.saved(A).cue_guids["{M1}"].c, G1, "im Projekt gespeichert")
+  check(song.R.doc.guids:find(G1, 1, true) ~= nil, "nächstes Dokument trägt die GUID")
+  check(song:is_current(), "gilt als gesendet: Live schickt nicht noch einmal")
+  eq(E.sends(function() E.frame() end), 0, "kein zweiter Sync wegen der GUIDs")
+  answer({ ok = true, msg = "ok", times = { seq = 40, cues = { ["{M2}"] = { n = "2", g = G2 } } } })
+  check(song.S.cue_guids["{M1}"].c == G1 and song.S.cue_guids["{M2}"].c == G2, "fehlt ein Marker in der Meldung, bleibt seine GUID")
+  answer({ ok = false, msg = "abgelehnt", times = { seq = 40, cues = { ["{M1}"] = { n = "5", g = G2 } } } })
+  eq(song.S.cue_guids["{M1}"].c, G1, "abgelehnter Sync ändert nichts")
+  A.markers = { { id = "{M2}" } }
+  E.frame("y")
+  answer({ ok = true, msg = "ok", times = { seq = 40, cues = {} } })
+  check(song.S.cue_guids["{M1}"] == nil and song.S.cue_guids["{M2}"].c == G2, "gelöschter Marker: GUID vergessen")
+end
+
 ---------------------------------------------------------------- vor dem ersten Speichern eingerichtet
 do
   local E = fresh_song()

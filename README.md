@@ -262,22 +262,32 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   von selbst um, z. B. „Opening - Main“ → „Main - Opening“.
 
 **Main-Sequenz**
-- Jeder Cue trägt in der ersten Zeile seiner Notiz `RS:<Marker-ID>` und ist so dauerhaft an seinen Reaper-Marker
-  gekoppelt. Ab der zweiten Zeile ist Platz für eigenen Text: Das Plugin liest ihn nicht und lässt ihn unverändert.
+- Jeder Cue trägt in der ersten Zeile seiner Notiz `RS:<Marker-ID> G<GUID>` und ist so dauerhaft an seinen
+  Reaper-Marker gekoppelt. `G` ist die GUID des Cues selbst (die seines Cue-Teils 0, wie im Export). Ab der zweiten
+  Zeile ist Platz für eigenen Text: Das Plugin liest ihn nicht und lässt ihn unverändert.
   - Marker **umbenannt** → derselbe Cue wird umbenannt.
   - Marker **verschoben** → nur das Timecode-Event wandert, der Cue bleibt.
   - Marker **neu** → neuer Cue an der passenden Stelle, ohne andere umzunummerieren (z. B. 1.1 zwischen 1 und 2).
   - Marker **gelöscht** → der Cue bleibt stehen (er könnte programmiert sein) und wird als „verwaist“ gemeldet.
-  - Cue in MA **kopiert** (`Copy Cue`) → MA kopiert die Notiz mit, zwei Cues tragen dieselbe Verknüpfung. Es gilt
-    der Cue, der zur Reihenfolge der Marker passt: die kleinste Nummer über dem Cue des Markers davor. Die Kopie
-    verliert beim nächsten Sync die erste Zeile ihrer Notiz und bleibt sonst unverändert; ein Hinweis nennt sie.
+  - Reaper merkt sich je Marker die GUID seines Cues (aus der Meldung von MA, im Projekt gespeichert) und sendet sie
+    mit. Das Plugin sucht den Cue zuerst über diese GUID, dann über die Notiz.
+  - Cue in MA **auf einen vorhandenen Cue kopiert** (`Copy Cue 5 At Cue 8`, *Overwrite*) → MA überschreibt Name und
+    Notiz von Cue 8, die GUID bleibt. Das Plugin findet Cue 8 über die GUID aus Reaper wieder für seinen Marker,
+    schreibt die Verknüpfung neu und gibt ihm den Markernamen zurück. Ohne GUID in Reaper (vor 4.10.3) verlor der
+    Marker seinen Cue und bekam einen neuen, leeren Cue.
+  - Cue in MA **auf eine freie Nummer kopiert** (`Copy Cue`) → MA kopiert die Notiz mit, gibt der Kopie aber eine neue
+    GUID. Es gilt der Cue, dessen eigene GUID in der Notiz steht. Die Kopie verliert beim nächsten Sync die erste Zeile ihrer Notiz und
+    bleibt sonst unverändert; ein Hinweis nennt sie. Ist das Original gelöscht, übernimmt die Kopie den Marker.
+  - Cue in MA **verschoben** (`Move Cue`) → die GUID bleibt, der Cue bleibt am Marker.
+  - Notiz ohne GUID (von Plugin-Versionen vor 4.10.2) → es gilt der Cue, der zur Reihenfolge der Marker passt: die
+    kleinste Nummer über dem Cue des Markers davor. Danach schreibt das Plugin die GUID in die Notiz.
     Bis 4.10.0 galt die Kopie mit der höheren Nummer: Der Timecode feuerte dann z. B. Cue 25 statt Cue 14.
 - Cues werden per Lua angelegt, nicht per `Store`. Ein gefüllter Programmer wird also nie in einen Cue gespeichert.
 - Neue Sequenzen werden ebenfalls nur per Lua leer angelegt, nie per `Store`. Klappt das nicht, gibt es einen Hinweis.
   Eine Bump-Sequenz heißt „Note - Projekt“ mit dem Notennamen aus dem Skript (Reaper-Notenname, z. B.
   „Boom1-3 - Opening“). Die Sync-Meldung nennt benannte Objekte.
 - **Follow-Cues:** Marker „Name++“ → Cue „Name“ + Follow-Cue „++Name“ (Trigger *Follow*), Nummer: Cue + 0.1, sonst
-  + 0.01, sonst + 0.001 – frei und vor dem nächsten Cue. Der Follow-Cue ist über die Notiz `RS:<Marker-ID>+F`
+  + 0.01, sonst + 0.001 – frei und vor dem nächsten Cue. Der Follow-Cue ist über die Notiz `RS:<Marker-ID>+F G<GUID>`
   gekoppelt; Umbenennen ändert auch ihn. Fällt das „++“ weg, bleibt er stehen (verwaist). Im Timecode feuert nur der
   Haupt-Cue; der Follow-Cue läuft automatisch danach.
 - **Cue-Zeiten:** Fade und Delay gelten für In und Out (`Set Sequence … Cue … Property "CueFade" …`, ebenso
@@ -285,7 +295,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   Follow-Cues bekommen keine Zeiten aus Reaper. „CueFade x“ setzt `CueInFade` = x und `CueOutFade` = „CueTiming“ (Out
   folgt In), „CueDelay“ ebenso (MA-Systemtest `time_key_auto`, an der Konsole bestätigt). Eine Zeit gilt als gleich,
   wenn In = x ist und Out „CueTiming“ oder ebenfalls x. Eine Warnung nennt die Werte, die MA meldet, wenn MA nicht setzt.
-- **Wer hat geändert?** Die Cue-Notiz merkt sich die zuletzt geschriebenen Zeiten: `RS:<Marker-ID> F2.5 D0`. Je Zeit
+- **Wer hat geändert?** Die Cue-Notiz merkt sich die zuletzt geschriebenen Zeiten: `RS:<Marker-ID> G<GUID> F2.5 D0`. Je Zeit
   entscheidet `protocol.time_action` (Plugin und Script gleich):
   - Wert in MA = Wert aus Reaper: nichts senden, Notiz nachziehen (auch nach *Übernehmen*).
   - Wert in MA = Notiz (nur Reaper hat geändert) oder keine Notiz (neuer Cue, ältere Version): Reaper schreibt.
@@ -303,7 +313,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (979 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
+- Unit-Tests: `lua tests/run.lua` (1024 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
   allein). Ein Test soll bei einer Regression scheitern und nur dann: geprüft werden Fakten (Werte in MA, Zahl der
   Schreibvorgänge, Nummern und IDs in Hinweisen), nicht Sätze oder interne Notizen.
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Ziele aus der
@@ -389,6 +399,19 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   … Cue 25` kopiert die Notiz `RS:{B}` mit (ebenso `RS:{B}+F` des Follow-Cues). Plugin 4.10.1: Marker behalten Cue 1,
   2, 2.1 und 3, Events zeigen auf sie, die Kopien 1.5, 25 und 26 verlieren nur die Verknüpfung, der nächste Sync ist
   ohne Hinweis.
+- onPC 2.5.1.1 (Test-Show, Sequenz 950) Cue-GUID gemessen: Nur der Cue-Teil 0 hat eine GUID (im Export
+  `<Part Guid="5E 8C …">`); `Get("Guid")` liefert nil, `Get("Guid", Enums.Roles.Display)` die GUID wie im Export.
+  `Copy Cue` gibt der Kopie eine neue GUID, `Move Cue` behält sie. Direkt nach `Append`/`Insert` ist der Cue-Teil noch
+  kein fertiges Objekt (`Get` fehlt); nach dem nächsten `Cmd` (hier `Label`) ist die GUID lesbar. Plugin 4.10.2: die
+  Notizen tragen nach dem ersten Sync ihre GUID; Kopien auf 0.5 und 2.5 (die nach der Reihenfolge passen würden) und
+  30 verlieren die Verknüpfung, Events zeigen auf 1, 2 und 3; nach `Move Cue 3 At Cue 3.5` bleibt 3.5 am Marker.
+  Nicht gemessen: die GUID nach Speichern und Laden der Show.
+- onPC Beta 2.5.74.8 (Show des Users, nicht gespeichert; Testsequenz 9950 und Timecode 997, danach gelöscht):
+  Plugin 4.10.3 mit GUIDs aus Reaper; `Copy … Cue 1 At … Cue 2`, *Overwrite* → Name und Notiz von Cue 2 überschrieben,
+  GUID bleibt; der nächste Sync findet Cue 2 für seinen Marker, ohne neuen Cue und ohne Hinweis. Gemessen:
+  `Sequences:Create(n)` legte zuerst bei 4950 und 9950 keine Sequenz an (Rückgabe nil); das Plugin meldet dann
+  „Sequenz n ließ sich nicht anlegen“. Später im selben Showfile (Pool `Count()` = 9999) ging `Create` bei 26, 3418–9999.
+  Vermutlich ist der Pool erst nach dem Scrollen in der Pool-Ansicht (oder nach einem Objekt mit hoher Nummer) so groß.
 - onPC 2.5.1.1 (Test-Show) mit dem echten Skript über UDP: fremder Timecode, fremde Main und fremder Bump abgelehnt,
   Opening dabei unverändert; Übernahme, Umbenennen des Projekts, „Alle Namen neu setzen“; Follow-Cue
   bekommt Trigger *Follow* (Cue 2.1); Reaper-Macros angelegt
