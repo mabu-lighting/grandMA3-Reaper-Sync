@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.11.0
+-- @version 4.11.1
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen: Press am Note-Anfang, Unpress (Loslassen oder ein anderer Trigger) am Ende.
@@ -303,7 +303,7 @@ end
 
 local S, R
 local edited, edited_global = false, false
-local TAB_SETTINGS = 4
+local TAB_SETTINGS = 3
 local ui = { tab = 1, show_warn = false }
 
 -- Aktion dieses Scripts ("_RS…") für den Autostart; nil, wenn es nicht über die Aktionsliste läuft
@@ -704,7 +704,7 @@ local function sync_card()
     ImGui.SameLine(ctx, x0 + w - sync_w - gap - art_w)
     local ca, an_on = row_switch("artnet", G.artnet.enabled, "Art-Net TC", y)
     if ca then G.artnet.enabled = an_on; edited_global = true end
-    hint("Art-Net Timecode senden. Ziel, Stream ID und Bildrate: Einstellungen › Art-Net Timecode")
+    hint("Art-Net Timecode senden. Ziel: Einstellungen › Art-Net Timecode")
     ImGui.SameLine(ctx, x0 + w - sync_w)
     ImGui.SetCursorPosY(ctx, y)
     if primary_button(song:is_sending() and "Sende …" or "Sync", sync_w, ImGui.GetFrameHeight(ctx), song:can_sync()) then song:sync() end
@@ -1063,26 +1063,26 @@ local function exec_preview()
   return #parts > 0 and table.concat(parts, "  ·  ") or "Keine Main-Sequenz und keine Bumps"
 end
 
-local function tab_timecode()
-  section("Timecode in MA", true)
+---------------------------------------------------------------------------
+-- Tab Einstellungen: erst alles, was im Projekt steht, dann alles, was für diesen Mac gilt. Die Karte oben und die Tabs
+-- Main und Bumps enthalten, was man je Song immer braucht.
+---------------------------------------------------------------------------
+
+-- Überschrift einer Gruppe: für welchen Bereich gelten die Abschnitte darunter?
+local function group(title, note, first)
+  if not first then ImGui.Dummy(ctx, 0, 16) end
+  ImGui.PushStyleColor(ctx, ImGui.Col_Text, C.accent)
+  bold(title, 15)
+  ImGui.PopStyleColor(ctx)
+  ImGui.SameLine(ctx, 0, 10)
+  text_dim(note)
+  ImGui.Separator(ctx)
+  ImGui.Dummy(ctx, 0, 2)
+end
+
+local function timecode_section()
+  section("Timecode", true)
   local x0 = ImGui.GetCursorPosX(ctx)
-  row_label("TC-Slot", x0)
-  ImGui.SetNextItemWidth(ctx, 150)
-  if ImGui.BeginCombo(ctx, "##tcslot", slot_label(S.tc_slot)) then
-    for _, s in ipairs(SLOT_CHOICES) do
-      if ImGui.Selectable(ctx, slot_label(s), s == S.tc_slot) then S.tc_slot = s; edited = true end
-    end
-    ImGui.EndCombo(ctx)
-  end
-  row_label("Offset", x0)
-  local co, ov = choice("tcoff", OFFSET_MODES, S.tc_offset_mode)
-  if co then S.tc_offset_mode = ov; edited = true end
-  if S.tc_offset_mode == "custom" then
-    ImGui.SameLine(ctx)
-    ImGui.SetNextItemWidth(ctx, 110)
-    local cc, v = text_input("tcoffc", song.key, "##tcoffc", "hh:mm:ss:ff", S.tc_offset_custom)
-    if cc then S.tc_offset_custom = v; edited = true end
-  end
   row_label("Startzeit", x0)
   local c1, mode = choice("tcmode", { { "auto", "Automatisch" }, { "manual", "Manuell" } }, S.tc_mode)
   if c1 then S.tc_mode = mode; edited = true end
@@ -1095,8 +1095,36 @@ local function tab_timecode()
     ImGui.AlignTextToFramePadding(ctx)
     text_dim(string.format("%s  aus %s", tc.text(R.offset, tc.rate_for(R.fps)), R.tc_src))
   end
+  row_label("Bildrate", x0)
+  local c3, rate = choice("an_r", ARTNET_RATES, S.artnet_rate)
+  if c3 then S.artnet_rate = rate; edited = true end
+  ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
+  text_dim(S.artnet_rate == "auto" and tc.rate_for(R.fps).label .. " fps, für Art-Net Timecode" or "für Art-Net Timecode")
+  row_label("Offset", x0)
+  local c4, ov = choice("tcoff", OFFSET_MODES, S.tc_offset_mode)
+  if c4 then S.tc_offset_mode = ov; edited = true end
+  ImGui.SameLine(ctx)
+  if S.tc_offset_mode == "custom" then
+    ImGui.SetNextItemWidth(ctx, 110)
+    local c5, v = text_input("tcoffc", song.key, "##tcoffc", "hh:mm:ss:ff", S.tc_offset_custom)
+    if c5 then S.tc_offset_custom = v; edited = true end
+    ImGui.SameLine(ctx)
+  end
+  ImGui.AlignTextToFramePadding(ctx); text_dim("in MA")
+  row_label("TC-Slot", x0)
+  ImGui.SetNextItemWidth(ctx, 150)
+  if ImGui.BeginCombo(ctx, "##tcslot", slot_label(S.tc_slot)) then
+    for _, sl in ipairs(SLOT_CHOICES) do
+      if ImGui.Selectable(ctx, slot_label(sl), sl == S.tc_slot) then S.tc_slot = sl; edited = true end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx); text_dim("in MA")
+end
 
+local function exec_section()
   section("Executors in MA")
+  local x0 = ImGui.GetCursorPosX(ctx)
   row_label("Page", x0)
   ImGui.SetNextItemWidth(ctx, 110)
   local c20, pg = committed("ex_page", song.key, S.exec_page or 0, function(v) return ImGui.InputInt(ctx, "##ex_page", v, 1) end)
@@ -1146,7 +1174,7 @@ local function adapter_combo()
 end
 
 local function artnet_section()
-  section("Art-Net Timecode")
+  section("Art-Net Timecode", true)
   local x0 = ImGui.GetCursorPosX(ctx)
   row_label("Ziel", x0)
   local c1, target = choice("an_t", ARTNET_TARGETS, G.artnet.target)
@@ -1166,14 +1194,8 @@ local function artnet_section()
   if c3 then G.artnet.stream = artnet.stream_id(sid); edited_global = true end
   ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
   text_dim("0 = Master. In MA dieselbe Stream ID (Art-Net, Tab Timecode)")
-  row_label("Bildrate", x0)
-  local c4, rate = choice("an_r", ARTNET_RATES, S.artnet_rate)
-  if c4 then S.artnet_rate = rate; edited = true end
-  if S.artnet_rate == "auto" then
-    ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx); text_dim(tc.rate_for(R.fps).label .. " fps")
-  end
-  local c5, sc = switch("an_s", G.artnet.scrub, "Im Stopp die Cursor-Position senden")
-  if c5 then G.artnet.scrub = sc; edited_global = true end
+  local c4, sc = switch("an_s", G.artnet.scrub, "Im Stopp die Cursor-Position senden")
+  if c4 then G.artnet.scrub = sc; edited_global = true end
 end
 
 -- MA-Plugin für die Konsole speichern (ma3ts/plugin_files.lua). ui.export = {ok=, text=} nach dem letzten Versuch,
@@ -1222,28 +1244,29 @@ local function plugin_section()
   end
 end
 
-local function tab_settings()
-  section("MIDI", true)
-  local x0 = ImGui.GetCursorPosX(ctx)
-  row_label("Spurfilter", x0)
+-- Was aus REAPER gelesen wird
+local function source_section()
+  section("Marker und Noten")
+  local c1, v1 = switch("follow_all", S.main.follow_all, "Follow-Cue für alle Marker anlegen")
+  if c1 then S.main.follow_all = v1; edited = true end
+  hint("Jeder Marker bekommt einen Follow-Cue, als stünde ++ am Ende.")
+  local c2, v2 = switch("skh", S.skip_hash_markers, "Marker ignorieren, die mit # beginnen")
+  if c2 then S.skip_hash_markers = v2; edited = true end
+  local c3, v3 = switch("skm", S.skip_muted, "Gemutete Items und Noten ignorieren")
+  if c3 then S.skip_muted = v3; edited = true end
+  local c4, v4 = switch("skt", S.skip_muted_tracks, "Gemutete Spuren ignorieren")
+  if c4 then S.skip_muted_tracks = v4; edited = true end
+  row_label("Spurfilter", ImGui.GetCursorPosX(ctx))
   ImGui.SetNextItemWidth(ctx, 220)
-  local c3, f = text_input("filter", song.key, "##filter", "alle Spuren", S.track_filter)
-  if c3 then S.track_filter = f; edited = true end
-  local c4, v4 = switch("skm", S.skip_muted, "Gemutete Items und Noten ignorieren")
-  if c4 then S.skip_muted = v4; edited = true end
-  local c5, v5 = switch("skt", S.skip_muted_tracks, "Gemutete Spuren ignorieren")
-  if c5 then S.skip_muted_tracks = v5; edited = true end
+  local c5, f = text_input("filter", song.key, "##filter", "alle Spuren", S.track_filter)
+  if c5 then S.track_filter = f; edited = true end
+  hint("Nur Noten von Spuren, deren Name diesen Text enthält.")
+end
 
-  section("Marker")
-  local c6, v6 = switch("skh", S.skip_hash_markers, "Marker ignorieren, die mit # beginnen")
-  if c6 then S.skip_hash_markers = v6; edited = true end
-  local c8, v8 = switch("follow_all", S.main.follow_all, "Follow-Cue für alle Marker anlegen")
-  if c8 then S.main.follow_all = v8; edited = true end
-  hint("Jeder Marker bekommt einen Follow-Cue, als stünde ++ am Ende. Gilt für dieses Projekt.")
-
-  section("Namen und Tag in MA")
-  local x1 = ImGui.GetCursorPosX(ctx)
-  row_label("Tag", x1)
+local function names_section()
+  section("Namen in MA")
+  local x0 = ImGui.GetCursorPosX(ctx)
+  row_label("Tag", x0)
   ImGui.SetNextItemWidth(ctx, 220)
   local done, typed = text_input("tag", song.key, "##tag", "kein Tag", S.tag)
   if done then S.tag = protocol.clean(typed); edited = true end
@@ -1252,13 +1275,12 @@ local function tab_settings()
     ImGui.SameLine(ctx)
     if ImGui.SmallButton(ctx, "= " .. S.project_name) then S.tag = S.project_name; edited = true end
   end
-  ImGui.SetCursorPosX(ctx, x1)
+  ImGui.SetCursorPosX(ctx, x0)
   if sync_button("Alle Namen neu setzen") then song:rename_all() end
   hint("Benennt Timecode und Sequenzen dieses Projekts nach dem Schema \"Name - Projekt\", auch von Hand vergebene Namen.")
+end
 
-  artnet_section()
-  plugin_section()
-
+local function window_section()
   section("Fenster")
   if not ACTION then
     text_dim("Beim Start von REAPER wieder öffnen: Script über die Aktionsliste starten")
@@ -1273,6 +1295,18 @@ local function tab_settings()
   hint("War das Fenster beim Beenden von REAPER offen, öffnet es sich beim nächsten Start wieder. Dafür steht oben in "
     .. "Scripts/__startup.lua ein eigener Abschnitt; andere Zeilen der Datei bleiben. Position und Größe merkt sich ReaImGui.")
   if ui.autostart_err then ImGui.TextColored(ctx, C.red, "__startup.lua: " .. ui.autostart_err) end
+end
+
+local function tab_settings()
+  group("Dieser Song", "im Reaper-Projekt gespeichert", true)
+  timecode_section()
+  source_section()
+  exec_section()
+  names_section()
+  group("Alle Songs", "auf diesem Mac gespeichert")
+  artnet_section()
+  plugin_section()
+  window_section()
 end
 
 local function tab_button(i, label, count)
@@ -1302,11 +1336,9 @@ local function draw()
   for _ in pairs(R.pitches) do nb = nb + 1 end
   tab_button(1, "Main", #R.markers); ImGui.SameLine(ctx, 0, 4)
   tab_button(2, "Bumps", nb); ImGui.SameLine(ctx, 0, 4)
-  tab_button(3, "Timecode"); ImGui.SameLine(ctx, 0, 4)
   tab_button(TAB_SETTINGS, "Einstellungen")
   ImGui.Spacing(ctx)
-  if ui.tab == 1 then tab_main() elseif ui.tab == 2 then tab_bumps()
-  elseif ui.tab == 3 then tab_timecode() else tab_settings() end
+  if ui.tab == 1 then tab_main() elseif ui.tab == 2 then tab_bumps() else tab_settings() end
 end
 
 ---------------------------------------------------------------------------

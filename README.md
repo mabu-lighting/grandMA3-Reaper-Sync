@@ -120,6 +120,10 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
 
 ## Benutzung
 
+Das Fenster hat drei Tabs: **Main** (Marker), **Bumps** (Noten) und **Einstellungen**. Die Einstellungen stehen in zwei
+Gruppen: *Dieser Song* (Timecode, Marker und Noten, Executors in MA, Namen in MA; im Reaper-Projekt gespeichert) und
+*Alle Songs* (Art-Net Timecode, grandMA3-Plugin, Fenster; auf diesem Mac gespeichert).
+
 0. **Projekt** oben eintragen, z. B. „Opening“. Vorbelegt ist der Dateiname. Neue Projekte haben keinen
    Ziel-Timecode und Live aus; gesendet wird erst, wenn ein Timecode gewählt ist.
 1. Verbindungsanzeige oben rechts anklicken und die IP der Konsole eintragen (onPC auf demselben Rechner: `127.0.0.1`).
@@ -129,7 +133,9 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    leeren Ziele nach dem Schema Song n → TC n, Main-Sequenz n·100+1, Bumps ab n·100+2 (nach Tonhöhe), Page n+10.
    Beispiel Song 13: TC 13, Main 1301, Bumps 1302…, Page 23. Gesetzte Ziele bleiben. Die Vorschau zeigt vorher,
    welche Nummern in MA schon zu einem anderen Projekt gehören. Kommen später Noten dazu, füllt **Eintragen** sie.
-   Im Tab **Timecode**, pro Song gespeichert:
+   Im Tab **Einstellungen** unter *Dieser Song*:
+   - **Startzeit:** *Automatisch* (LTC-Item oder Projekt-Offset) oder *Manuell*
+   - **Bildrate** des Art-Net Timecodes: *Auto* (aus dem LTC-Item bzw. Projekt) oder fest 24 / 25 / 29,97 DF / 30
    - **TC-Slot:** *Unverändert* (MA-Einstellung bleibt), *Internal*, *Selected* oder *Slot 1–16*
    - **Offset:** *Unverändert*, *Startzeit* (TC-Start aus Reaper: LTC-Item, Projekt-Offset oder manuelle Startzeit)
      oder *Eigener* (hh:mm:ss:ff). Weicht der Offset in MA vom TC-Start in Reaper ab, werden die Event-Zeiten passend
@@ -187,7 +193,7 @@ Alle Song-Einstellungen werden im Reaper-Projekt gespeichert (Projekt speichern 
 
 ### Tag
 
-Im Tab **Einstellungen** unter *Namen und Tag in MA* einen Tag eintragen (oder mit „= Projektname“ übernehmen). Beim
+Im Tab **Einstellungen** unter *Namen in MA* einen Tag eintragen (oder mit „= Projektname“ übernehmen). Beim
 nächsten Sync legt das Plugin den Tag im Tag-Pool an, falls es ihn noch nicht gibt, und weist ihn der Main-Sequenz und
 allen Bump-Sequenzen des Projekts zu. Andere Tags an den Sequenzen bleiben. Wird der Tag geändert oder geleert, entfernt
 das Plugin den bisherigen Projekt-Tag von diesen Sequenzen; bei einer Übernahme durch ein anderes Projekt ersetzt dessen
@@ -215,7 +221,7 @@ Tag den alten. Der Tag selbst bleibt im Tag-Pool stehen.
 
 Oben mit dem Schalter **Art-Net TC** einschalten. Die Zeile darunter zeigt die Uhr und das Ziel; sie ist immer da, damit
 der Schalter nicht wandert.
-Im Tab **Einstellungen** unter *Art-Net Timecode*:
+Im Tab **Einstellungen** unter *Art-Net Timecode* (die Bildrate steht beim Song unter *Timecode*):
 - **Ziel** (Port 6454):
   - *MA-IP:* die IP aus der Verbindung
   - *Broadcast:* nur den **Netzwerkadapter** wählen (Name wie in den Systemeinstellungen, dazu seine IP). Die
@@ -225,7 +231,6 @@ Im Tab **Einstellungen** unter *Art-Net Timecode*:
   - *Eigene IP:* eine Adresse von Hand
 - **Stream ID:** 0 bis 255, Standard 0 (Master-Stream). Steht in jedem Paket in Byte 13 (Art-Net 4, Revision DK).
   Gilt für diesen Rechner, wie das Ziel. Senden mehrere Rechner Timecode an ein MA, braucht jeder eine eigene Stream ID.
-- **Bildrate:** Auto (aus dem LTC-Item bzw. Projekt) oder fest 24 / 25 / 29,97 DF / 30 – pro Song gespeichert
 - **Im Stopp die Cursor-Position senden:** Jede Cursor-Bewegung im Stopp wird als einzelnes Timecode-Paket gesendet
 - Zeit = Reaper-Position + TC-Start (LTC-Item, Projekt-Offset oder manuell). Beim Abspielen geht ein Paket pro Frame
   raus, zusätzlich jede Sekunde ein Lebenszeichen.
@@ -234,7 +239,7 @@ In MA (ab 2.4) den Empfang so einrichten (Menü *DMX Protocols* → *Art-Net*):
 1. Das richtige Interface wählen und **Enable Input** einschalten.
 2. Im Tab **Timecode** eine Zeile mit *Enabled* = Yes und *Mode* = Input anlegen.
 3. In dieser Zeile **Stream ID** auf denselben Wert wie in Reaper stellen und den **Timecode Slot** wählen.
-4. Den Timecode diesem TC-Slot zuweisen (Tab Timecode im Script: *TC-Slot*).
+4. Den Timecode diesem TC-Slot zuweisen (im Script: *Einstellungen* → *Timecode* → *TC-Slot*).
 
 MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
@@ -255,7 +260,7 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
   ID) werden nie automatisch geleert, weil sie zu jedem Projekt gehören können.
 - Gibt es für eine Sequenz einen eigenen Track und zusätzlich einen von Hand angelegten, wird nur der eigene befüllt.
 
-**Executors** (nur mit *Page* im Tab Timecode, bei *Sync + Executors* oder mit *Bei jedem Sync zuweisen*)
+**Executors** (nur mit *Page* unter *Einstellungen* → *Executors in MA*, bei *Sync + Executors* oder mit *Bei jedem Sync zuweisen*)
 - Die Main-Sequenz liegt auf Executor 201 der Page, zwei hoch (belegt auch 301). Die Bumps liegen ab 101 nebeneinander,
   in der Reihenfolge ihrer Sequenznummern. Wing 2 beginnt bei 216/116, Wing 3 bei 231/131 usw. (15 Spalten je Wing).
 - Die Taste jedes Bumps bekommt seine Press-Action aus Reaper (Temp, Top, Flash, On, Off, Toggle, Go+, Go-, Goto, Black,

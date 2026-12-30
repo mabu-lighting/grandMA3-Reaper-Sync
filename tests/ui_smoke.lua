@@ -267,9 +267,11 @@ STEPS[144] = function(song)
   expect(b and b.seq == 14, "Auto-Vorschlag: Sequenz %s statt 14", tostring(b and b.seq))
 end
 
+-- je 15 Frames: Main, Bumps, Einstellungen (doppelt: der längste Tab); die Schritte oben rechnen mit dieser Folge
+local TABS = { 1, 2, 3, 3 }
 local function tick()
   n = n + 1
-  local tab = math.floor(n / 15) % 4 + 1
+  local tab = TABS[math.floor(n / 15) % #TABS + 1]
   api.set_tab(tab)
   if STEPS[n] then STEPS[n](api.song) end
   local okf, ef = pcall(api.frame)
