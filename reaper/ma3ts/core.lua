@@ -266,7 +266,8 @@ end
 --[[
  markers: { {id=GUID, name=, t=Projektzeit}, ... } → nach Zeit sortiert, relativ zu time0
  opts: time0; tempo(t) → bpm, per_bar an Projektzeit t (Standard 120, 4);
-       fade = Standard-Fade {n=, unit=} oder nil (dann bleiben Fade und Delay ohne Steuerbefehl in MA unverändert)
+       fade = Standard-Fade {n=, unit=} oder nil (dann bleiben Fade und Delay ohne Steuerbefehl in MA unverändert);
+       follow_all = true: jeder Marker gilt, als stünde "++" am Ende
  Rückgabe je Marker, Zeiten je tk aus protocol.TIMES:
    {id, name, t, follow, [tk.key] = Sekunden|nil (fade, delay: so gehen sie an MA),
     spec = {[tk.short] = {n=, unit=}}, own = {[tk.short] = true, wenn der Marker selbst /f bzw. /d hat}}
@@ -284,7 +285,8 @@ function M.prepare_markers(markers, opts)
       local name, follow, times = M.parse_marker(m.name)
       if name == "" then name = "Marker " .. tostring(m.num or (#out + 1)) end
       local bpm, per_bar = tempo(m.t)
-      local pm = { id = m.id, name = name, t = round_ms(math.max(0, m.t - time0)), follow = follow or nil, spec = {}, own = {} }
+      local pm = { id = m.id, name = name, t = round_ms(math.max(0, m.t - time0)),
+        follow = (follow or opts.follow_all) and true or nil, spec = {}, own = {} }
       for _, tk in ipairs(protocol.TIMES) do
         local spec = times[tk.short] or default[tk.short]
         pm.spec[tk.short], pm.own[tk.short] = spec, times[tk.short] and true or nil
@@ -381,6 +383,22 @@ function M.song_targets(S, n, pitches)
     used[no] = true
   end
   return t
+end
+
+-- Nächste freie Bump-Sequenz: die kleinste Nummer über der Main-Sequenz im selben Hunderterblock (Main 1501 → 1502 bis
+-- 1599), die kein Bump des Songs nutzt und die in MA nicht belegt ist. Ohne Main-Sequenz zählt die Song-Nummer, sonst
+-- geht es nach dem höchsten Bump weiter. taken(no) → true, wenn es die Sequenz in MA schon gibt. nil = kein Vorschlag.
+function M.next_seq(S, taken)
+  local used, top = {}, nil
+  for _, b in pairs(S.bumps) do
+    if b.seq then used[b.seq], top = true, math.max(top or 0, b.seq) end
+  end
+  local base = S.main.seq or (S.song_no and S.song_no * M.SONG_BLOCK + 1) or top
+  if not base then return nil end
+  for no = base + 1, math.min(protocol.MAX_POOL, (base // M.SONG_BLOCK + 1) * M.SONG_BLOCK - 1) do
+    if not used[no] and not taken(no) then return no end
+  end
+  return nil
 end
 
 -- Fehlt dem Song ein Ziel, das die Song-Nummer füllen kann? Die Page zählt nicht: 0 = aus ist eine Wahl.

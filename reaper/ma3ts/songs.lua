@@ -187,8 +187,8 @@ end
 -- Antwort auf die Nachfrage: löschen (ein Sync mit Lösch-Liste) oder behalten
 function M:drop_follow(ids) send(self, { drop_follow = ids }) end
 
-function M:keep_follow(id)
-  self.S.keep_follow[id] = true
+function M:keep_follow(ids)
+  for _, id in ipairs(ids) do self.S.keep_follow[id] = true end
   self:changed()
 end
 

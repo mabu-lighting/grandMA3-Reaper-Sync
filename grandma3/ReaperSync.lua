@@ -17,7 +17,7 @@
 
 local pluginName, componentName, signalTable, myHandle = select(1, ...)
 
-local VERSION = "4.10.3"
+local VERSION = "4.11.0"
 
 local socket_ok, socket = pcall(require, "socket")
 local json_ok, json = pcall(require, "json")

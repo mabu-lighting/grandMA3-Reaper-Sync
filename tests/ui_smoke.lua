@@ -20,6 +20,19 @@ end
 reaper.MIDI_Sort(take)
 for i, n in ipairs({ "Start", "Intro", "Hit++", "Drop /f2b /d1t ++", "Ende /f=2,6" }) do reaper.AddProjectMarker(0, false, i * 4, 0, n, -1) end
 
+-- Klicks aus dem Test: click[Anfang der Beschriftung] = true gilt für den nächsten Knopf oder Listeneintrag damit
+local click, clicked = {}, {}
+for _, fn in ipairs({ "ImGui_Button", "ImGui_Selectable" }) do
+  local orig = reaper[fn]
+  reaper[fn] = function(ctx, label, ...)
+    local hit = orig(ctx, label, ...)
+    for want in pairs(click) do
+      if label:sub(1, #want) == want or label:sub(-#want) == want then click[want] = nil; clicked[#clicked + 1] = label; return true end
+    end
+    return hit
+  end
+end
+
 MA3TS_TEST = {}
 local ok, e = pcall(dofile, repo .. "/reaper/MA3_TimecodeSync.lua")
 if not ok then L("LADEN FEHLGESCHLAGEN %s", tostring(e)); log:close(); reaper.Main_OnCommand(40004, 0); return end
@@ -69,6 +82,58 @@ local STEPS = {
   end,
   [115] = function(song) song.result = { ok = false, msg = "Fehler", time = "12:00:00" } end,
 }
+
+-- Broadcast über einen Netzwerkadapter: die Liste dieses Rechners lesen, senden aber nur an ihn selbst
+STEPS[42] = function()
+  api.adapters:refresh(reaper.time_precise())
+  for _, e in ipairs(api.adapters.list) do
+    expect(e.ip:match("^%d+%.%d+%.%d+%.%d+$") and e.broadcast:match("^%d+%.%d+%.%d+%.%d+$"), "Netzwerkadapter: %s", e.dev)
+  end
+  L("Netzwerkadapter: %d", #api.adapters.list)
+  api.adapters.refresh = function(self, now)
+    self.at, self.list = now, { { dev = "lo0", name = "Test", ip = "127.0.0.1", broadcast = "127.0.0.1" } }
+  end
+  api.adapters:refresh(reaper.time_precise())
+  api.G.artnet.target = "broadcast"
+end
+STEPS[48] = function()
+  expect(api.G.artnet.adapter == "lo0" and api.artnet.err == nil and api.artnet.dest and api.artnet.dest.ip == "127.0.0.1",
+    "Broadcast: Adapter %s, Fehler %s", tostring(api.G.artnet.adapter), tostring(api.artnet.err))
+end
+STEPS[52] = function() api.adapters.list = {} end -- Adapter abgezogen
+STEPS[54] = function()
+  expect(api.artnet.err ~= nil and api.artnet.dest == nil, "Adapter fehlt: kein Fehler gemeldet")
+  api.G.artnet.target = "custom"
+end
+
+-- Follow-Cue für alle Marker, danach die gemeinsame Nachfrage für viele Marker
+STEPS[60] = function(song) song.S.main.follow_all = true; song:changed() end
+STEPS[62] = function(song)
+  local with = 0
+  for _, m in ipairs(song.R.markers) do if m.follow then with = with + 1 end end
+  L("Follow für alle: %d von %d Markern", with, #song.R.markers)
+  expect(with == 5, "Follow für alle: %d von 5", with)
+  song.S.main.follow_all = false; song:changed()
+end
+STEPS[108] = function(song)
+  local uf = {}
+  for i, m in ipairs(song.R.markers) do uf[m.id] = i .. ".1" end
+  song.result = { ok = true, msg = "ok", time = "12:00:00", cues = {}, unfollowed = uf }
+end
+
+-- MA-Plugin auf einen Stick speichern (Tab Einstellungen, Frames 105-119): Knopf, nachgebauter Stick
+STEPS[106] = function()
+  local vol = os.getenv("MA3TS_VOLUMES")
+  package.loaded["ma3ts.plugin_files"].VOLUMES = vol
+  click["Auf USB-Stick speichern"] = true
+end
+STEPS[107] = function()
+  local e = api.ui.export or {}
+  L("USB-Stick: %s", tostring(e.text))
+  local f = io.open(os.getenv("MA3TS_VOLUMES") .. "/STICK/grandMA3/gma3_library/datapools/plugins/ReaperSync.lua", "rb")
+  expect(e.ok and f, "Plugin nicht auf dem Stick")
+  if f then f:close() end
+end
 
 -- Fade-Fahnen: Regionen in der Ruler-Lane "MA3 Fades"; Marker des Projekts zählen mit (dürfen sich nicht ändern)
 local function flag_state()
@@ -193,6 +258,15 @@ STEPS[146] = function(song)
   api.net.connected = false
 end
 
+-- Tab Bumps (Frames 135-149): Auswahl der dritten Note öffnen, „Auto“ nehmen: Main 11, Bumps 12 und 13 → 14
+STEPS[140] = function() click["##b60"] = true end
+STEPS[142] = function() click["Auto: "] = true end
+STEPS[144] = function(song)
+  local b = song.S.bumps[60]
+  L("Auto-Vorschlag: %s → Sequenz %s", tostring(clicked[#clicked]), tostring(b and b.seq))
+  expect(b and b.seq == 14, "Auto-Vorschlag: Sequenz %s statt 14", tostring(b and b.seq))
+end
+
 local function tick()
   n = n + 1
   local tab = math.floor(n / 15) % 4 + 1
@@ -204,12 +278,13 @@ local function tick()
     if fails < 5 then L("FEHLER Tab %d Frame %d: %s", tab, n, tostring(ef)) end
   end
   if n < 160 then reaper.defer(tick) return end
-  -- Der Art-Net-Schalter darf nicht wandern: gleiche Breite für jede Zeit, auch bei schmalen Ziffern wie 1
+  for want in pairs(click) do expect(false, "Knopf nicht gefunden: %s", want) end
+  -- Die Uhr darf nicht zittern: gleiche Breite für jede Zeit, auch bei schmalen Ziffern wie 1
   L("Schrift: \"11\" %.1f px, \"00\" %.1f px", api.text_width("11"), api.text_width("00"))
-  local w0 = api.switch_width("Art-Net", "00:00:00:00")
+  local w0 = api.fixed_width("00:00:00:00")
   for _, t in ipairs({ "11:11:11:11", "--:--:--:--", "01;23;45;29", "23:59:59:24" }) do
-    local w = api.switch_width("Art-Net", t)
-    if math.abs(w - w0) > 0.01 then fails = fails + 1; L("FEHLER Art-Net-Schalter %s: %.2f px statt %.2f px", t, w, w0) end
+    local w = api.fixed_width(t)
+    if math.abs(w - w0) > 0.01 then fails = fails + 1; L("FEHLER Uhr %s: %.2f px statt %.2f px", t, w, w0) end
   end
   L("ENDE %d Frames, %d Fehler, Art-Net %s", n, fails, tostring(api.artnet.text))
   log:close()

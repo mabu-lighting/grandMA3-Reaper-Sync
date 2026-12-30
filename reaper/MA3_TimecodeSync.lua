@@ -1,5 +1,5 @@
 -- @description MA3 Timecode Sync – Marker als Main-Sequenz, MIDI-Noten als Bumps, live nach grandMA3
--- @version 4.10.3
+-- @version 4.11.0
 -- @about
 --   Reaper-Marker werden zu Cues einer Main-Sequenz (Go+/Goto im Timecode),
 --   MIDI-Noten zu Bumps auf Sequenzen: Press am Note-Anfang, Unpress (Loslassen oder ein anderer Trigger) am Ende.
@@ -21,6 +21,7 @@ local core = require("ma3ts.core")
 local protocol = require("ma3ts.protocol")
 local netlib = require("ma3ts.net")
 local artnet = require("ma3ts.artnet")
+local adapters = require("ma3ts.adapters")
 local tc = require("ma3ts.tc")
 local palette = require("ma3ts.palette")
 local settings = require("ma3ts.settings")
@@ -29,6 +30,7 @@ local songs = require("ma3ts.songs")
 local flags = require("ma3ts.flags")
 local field = require("ma3ts.field")
 local autostart = require("ma3ts.autostart")
+local plugin_files = require("ma3ts.plugin_files")
 
 if not reaper.ImGui_CreateContext then
   reaper.MB("Dieses Skript braucht die Erweiterung ReaImGui (über ReaPack installieren).", "MA3 Timecode Sync", 0)
@@ -61,6 +63,7 @@ local net = socket and netlib.new(socket, reaper.time_precise)
 local song = songs.new({ settings = settings, project = project, net = net, flags = flags, clock = reaper.time_precise })
 local G = settings.load_global() -- globale Einstellungen (Verbindung, Art-Net): gehören der Oberfläche
 local an = artnet.sender(socket)
+local net_adapters = adapters.new(adapters.reaper_run)
 
 -- Reaper-Aktionen zu den Transport-Befehlen aus den MA-Macros (Namen und Beschriftung: protocol.TRANSPORT)
 local TRANSPORT_ACTION = {
@@ -217,36 +220,29 @@ local function draw_fixed(dl, x, y, col, s)
   end
 end
 
--- Schalter mit Beschriftung und optional einem laufenden Wert dahinter (feste Zellen, siehe draw_fixed)
-local SWITCH_W, SWITCH_H, SWITCH_GAP, TAIL_GAP = 36, 20, 10, 8
-local function switch_width(label, tail)
-  local w = SWITCH_W
-  if label then w = w + SWITCH_GAP + ImGui.CalcTextSize(ctx, label) end
-  if tail then w = w + TAIL_GAP + fixed_width(tail) end
-  return w
+local SWITCH_W, SWITCH_H, SWITCH_GAP = 36, 20, 10
+local function switch_width(label)
+  return SWITCH_W + (label and SWITCH_GAP + ImGui.CalcTextSize(ctx, label) or 0)
 end
 
--- gibt (geändert, neuer Wert) zurück
-local function switch(id, value, label, tail)
+-- Schalter mit Beschriftung; gibt (geändert, neuer Wert) zurück
+local function switch(id, value, label)
   local h, w = SWITCH_H, SWITCH_W
   local x, y = ImGui.GetCursorScreenPos(ctx)
-  local clicked = ImGui.InvisibleButton(ctx, id, switch_width(label, tail), h)
+  local clicked = ImGui.InvisibleButton(ctx, id, switch_width(label), h)
   if clicked then value = not value end
   local dl = ImGui.GetWindowDrawList(ctx)
   ImGui.DrawList_AddRectFilled(dl, x, y, x + w, y + h, value and C.accent or C.panel3, h / 2)
   ImGui.DrawList_AddCircleFilled(dl, value and (x + w - h / 2) or (x + h / 2), y + h / 2, h / 2 - 3, value and C.on_accent or C.dim)
-  if label then
-    ImGui.DrawList_AddText(dl, x + w + SWITCH_GAP, y + 2, C.text, label)
-    if tail then draw_fixed(dl, x + w + SWITCH_GAP + ImGui.CalcTextSize(ctx, label) + TAIL_GAP, y + 2, C.text, tail) end
-  end
+  if label then ImGui.DrawList_AddText(dl, x + w + SWITCH_GAP, y + 2, C.text, label) end
   return clicked, value
 end
 
 -- Schalter in einer Zeile mit Feldern und Knöpfen: senkrecht mittig zur Feldhöhe. y = Oberkante der Zeile
 -- (ohne Angabe die aktuelle Zeile).
-local function row_switch(id, value, label, tail, y)
+local function row_switch(id, value, label, y)
   ImGui.SetCursorPosY(ctx, (y or ImGui.GetCursorPosY(ctx)) + (ImGui.GetFrameHeight(ctx) - SWITCH_H) / 2)
-  return switch(id, value, label, tail)
+  return switch(id, value, label)
 end
 
 local function segmented(id, options, current)
@@ -307,6 +303,7 @@ end
 
 local S, R
 local edited, edited_global = false, false
+local TAB_SETTINGS = 4
 local ui = { tab = 1, show_warn = false }
 
 -- Aktion dieses Scripts ("_RS…") für den Autostart; nil, wenn es nicht über die Aktionsliste läuft
@@ -359,8 +356,9 @@ local picker = { filter = "" }
 -- Höchstens so viele Zeilen je Frame: Jede Zeile kostet Zeit (ohne ListClipper), mehr liest niemand; die Suche grenzt ein.
 local PICK_MAX = 400
 
--- Popup mit Suche über die MA-Liste what (protocol.LISTS); gibt (geändert, nummer) zurück
-local function pool_picker(id, what, current, width, new_name)
+-- Popup mit Suche über die MA-Liste what (protocol.LISTS); gibt (geändert, nummer) zurück.
+-- suggest() → freie Nummer für die Zeile „Auto“ ganz oben, oder nil
+local function pool_picker(id, what, current, width, new_name, suggest)
   local changed, value = false, current
   local label = pool_label(what, current, new_name)
   ImGui.PushStyleVar(ctx, ImGui.StyleVar_ButtonTextAlign, 0, 0.5)
@@ -382,6 +380,15 @@ local function pool_picker(id, what, current, width, new_name)
       if ImGui.Selectable(ctx, string.format("%d  %s", math.floor(num), exists or new_txt), false) then
         changed, value = true, math.floor(num)
       end
+      ImGui.Separator(ctx)
+    end
+    local auto = f == "" and suggest and suggest() or nil
+    if auto then
+      ImGui.PushStyleColor(ctx, ImGui.Col_Text, C.accent)
+      if ImGui.Selectable(ctx, string.format("Auto: %d  %s", auto, new_name), false) then changed, value = true, auto end
+      ImGui.PopStyleColor(ctx)
+      hint(net:list_complete(what) and "Nächste freie Nummer dieses Songs"
+        or "Nächste Nummer dieses Songs. Nicht geprüft, ob sie in MA schon belegt ist: Die Liste aus MA fehlt noch.")
       ImGui.Separator(ctx)
     end
     local keys = {}
@@ -491,7 +498,7 @@ local function status_line()
   if S._pending then return end
   local result = song.result
   if an.err then
-    status_dot(C.red); ImGui.TextColored(ctx, C.red, "Art-Net: " .. an.err)
+    status_dot(C.red); ImGui.TextColored(ctx, C.red, "Art-Net Timecode: " .. an.err)
   end
   if not net.connected and net.problem then
     status_dot(C.red); ImGui.Text(ctx, net.problem .. "  ·  " .. (net.remedy or "Verbindung oben rechts prüfen"))
@@ -537,17 +544,34 @@ local function status_line()
   end
 end
 
--- Nachfrage je Marker, der kein "++" mehr hat, dessen Follow-Cue aber noch in MA steht
+-- Nachfrage für Marker ohne Follow (kein "++", Einstellung aus), deren Follow-Cue noch in MA steht: einzeln, bei vielen
+-- (Einstellung „Follow-Cue für alle Marker“ ausgeschaltet) in einer Zeile
+local FOLLOW_SINGLE_MAX = 3
 local function follow_prompt()
   if S._pending then return end
-  for _, f in ipairs(song:unfollowed()) do
+  local list = song:unfollowed()
+  if #list > FOLLOW_SINGLE_MAX then
+    local ids, names = {}, {}
+    for i, f in ipairs(list) do ids[i], names[i] = f.id, string.format("%s  %s", f.cue, f.name) end
+    status_dot(C.warn)
+    ImGui.Text(ctx, string.format("%d Marker ohne Follow: Follow-Cues in MA löschen?", #list))
+    hint(table.concat(names, "\n"))
+    ImGui.SameLine(ctx, 0, 12)
+    if sync_button("Alle löschen", true) then song:drop_follow(ids) end
+    hint("Löscht diese Follow-Cues in MA. Programmierte Werte darin gehen verloren.")
+    ImGui.SameLine(ctx)
+    if ImGui.SmallButton(ctx, "Alle behalten") then song:keep_follow(ids) end
+    hint("Die Cues bleiben in MA, mit Trigger Follow.")
+    return
+  end
+  for _, f in ipairs(list) do
     status_dot(C.warn)
     ImGui.Text(ctx, string.format('"%s" ohne ++: Follow-Cue %s in MA löschen?', f.name, f.cue))
     ImGui.SameLine(ctx, 0, 12)
     if sync_button("Löschen##drop" .. f.id, true) then song:drop_follow({ f.id }) end
     hint("Löscht den Cue in MA. Programmierte Werte darin gehen verloren.")
     ImGui.SameLine(ctx)
-    if ImGui.SmallButton(ctx, "Behalten##keep" .. f.id) then song:keep_follow(f.id) end
+    if ImGui.SmallButton(ctx, "Behalten##keep" .. f.id) then song:keep_follow({ f.id }) end
     hint("Der Cue bleibt in MA, mit Trigger Follow. Reaper fragt wieder, wenn der Marker erneut ++ bekommt und verliert.")
   end
 end
@@ -641,6 +665,25 @@ local function song_row(x0)
   for _, w in ipairs(taken) do ImGui.SetCursorPosX(ctx, x0 + LABEL_W); ImGui.TextColored(ctx, C.warn, w) end
 end
 
+-- Uhr des Art-Net Timecodes: eigene Zeile, die immer da ist. So verschiebt das Einschalten nichts.
+local function clock_row(x0)
+  row_label("Art-Net TC", x0)
+  local on = G.artnet.enabled
+  ImGui.PushFont(ctx, F.bold, 15)
+  local x, y = ImGui.GetCursorScreenPos(ctx)
+  local fh = ImGui.GetFrameHeight(ctx)
+  draw_fixed(ImGui.GetWindowDrawList(ctx), x, y + (fh - ImGui.GetTextLineHeight(ctx)) / 2, on and C.text or C.faint, an.text)
+  ImGui.Dummy(ctx, fixed_width(an.text), fh)
+  ImGui.PopFont(ctx)
+  ImGui.SameLine(ctx, 0, 14)
+  ImGui.AlignTextToFramePadding(ctx)
+  local dest = an.dest
+  if not on then text_dim("aus")
+  elseif not dest then text_dim("wird nicht gesendet")
+  elseif dest.adapter then text_dim(string.format("Broadcast über %s", dest.adapter.name)); hint("an " .. dest.ip)
+  else text_dim("an " .. dest.ip) end
+end
+
 local function sync_card()
   local vis = card_begin("sync")
   if vis then
@@ -649,23 +692,23 @@ local function sync_card()
     header_row(x0, w)
 
     row_label("Timecode", x0)
-    local art_tc = G.artnet.enabled and an.text or nil
-    local live_w = switch_width("Live")
-    local art_w = switch_width("Art-Net", art_tc)
+    local live_w, art_w = switch_width("Live"), switch_width("Art-Net TC")
     local sync_w, gap = 104, 18
     local right = live_w + art_w + sync_w + gap * 3
     local c1, no = pool_picker("tc", "tc", S.tc_no, math.max(120, w - LABEL_W - right), S.project_name)
     if c1 then S.tc_no = no; edited = true end
     ImGui.SameLine(ctx, x0 + w - right + gap)
     local y = ImGui.GetCursorPosY(ctx)
-    local c2, live = row_switch("live", S.live, "Live", nil, y)
+    local c2, live = row_switch("live", S.live, "Live", y)
     if c2 then song:set_live(live) end
     ImGui.SameLine(ctx, x0 + w - sync_w - gap - art_w)
-    local ca, an_on = row_switch("artnet", G.artnet.enabled, "Art-Net", art_tc, y)
+    local ca, an_on = row_switch("artnet", G.artnet.enabled, "Art-Net TC", y)
     if ca then G.artnet.enabled = an_on; edited_global = true end
+    hint("Art-Net Timecode senden. Ziel, Stream ID und Bildrate: Einstellungen › Art-Net Timecode")
     ImGui.SameLine(ctx, x0 + w - sync_w)
     ImGui.SetCursorPosY(ctx, y)
     if primary_button(song:is_sending() and "Sende …" or "Sync", sync_w, ImGui.GetFrameHeight(ctx), song:can_sync()) then song:sync() end
+    clock_row(x0)
     song_row(x0)
 
     ImGui.Spacing(ctx)
@@ -775,7 +818,7 @@ end
 
 local function tab_main()
   local y = ImGui.GetCursorPosY(ctx)
-  local c1, en = row_switch("main_en", S.main.enabled, "Aktiv", nil, y)
+  local c1, en = row_switch("main_en", S.main.enabled, "Aktiv", y)
   if c1 then S.main.enabled = en; edited = true end
   if not S.main.enabled then return end
   ImGui.SameLine(ctx, 0, 22)
@@ -920,6 +963,11 @@ local function bump_drift_line(d)
   hint("Schreibt die Action aus Reaper nach MA und ersetzt die Änderung in MA.")
 end
 
+-- Vorschlag „Auto“ für die Sequenz eines Bumps
+local function next_bump_seq()
+  return core.next_seq(S, function(no) return net:entry("seq", no) ~= nil end)
+end
+
 local function tab_bumps()
   local list, seen = {}, {}
   for p in pairs(R.pitches) do list[#list + 1] = p; seen[p] = true end
@@ -959,7 +1007,7 @@ local function tab_bumps()
       elseif name ~= pitch then text_dim(string.format("%s  %d×", pitch, info.count))
       else text_dim(string.format("%d×", info.count)) end
       ImGui.TableNextColumn(ctx)
-      local c2, no = pool_picker("b" .. p, "seq", b.seq, nil, core.seq_name(name, S.project_name))
+      local c2, no = pool_picker("b" .. p, "seq", b.seq, nil, core.seq_name(name, S.project_name), next_bump_seq)
       if c2 then b.seq = no; b.label = name; put() end
       ImGui.TableNextColumn(ctx)
       local c3, trig = trigger_combo("t" .. p, b.trigger)
@@ -991,7 +1039,6 @@ for _, s in ipairs(protocol.SLOTS) do SLOT_CHOICES[#SLOT_CHOICES + 1] = s end
 local function slot_label(s) return SLOT_LABEL[s] or ("Slot " .. s) end
 
 local OFFSET_MODES = { { "keep", "Unverändert" }, { "start", "Startzeit" }, { "custom", "Eigener" } }
-local BROADCAST = settings.global_defaults().artnet.broadcast
 local ARTNET_TARGETS = { { "ma", "MA-IP" }, { "broadcast", "Broadcast" }, { "custom", "Eigene IP" } }
 local ARTNET_RATES = { { "auto", "Auto" } }
 for _, r in ipairs(tc.RATES) do ARTNET_RATES[#ARTNET_RATES + 1] = { r.id, r.label } end
@@ -1066,7 +1113,7 @@ local function tab_timecode()
     text_dim("Tasten der Bumps wie ihr Trigger. Fremd belegte Executors bleiben unverändert.")
     ImGui.SetCursorPosX(ctx, x0 + LABEL_W)
     local y = ImGui.GetCursorPosY(ctx)
-    local c22, auto = row_switch("ex_auto", S.exec_auto, "Bei jedem Sync zuweisen", nil, y)
+    local c22, auto = row_switch("ex_auto", S.exec_auto, "Bei jedem Sync zuweisen", y)
     if c22 then S.exec_auto = auto; edited = true end
     hint("Aus: Sync ändert keine Executors. Zuweisen nur mit „Sync + Executors“.")
     if not S.exec_auto then
@@ -1076,33 +1123,103 @@ local function tab_timecode()
       hint("Sendet einen Sync und legt dabei Main und Bumps auf die Executors dieser Page.")
     end
   end
+end
 
-  section("Art-Net senden")
+local function adapter_label(e) return string.format("%s  ·  %s", e.name, e.ip) end
+
+-- Netzwerkadapter für Broadcast: die Adresse folgt aus dem Adapter
+local function adapter_combo()
+  local a = G.artnet
+  local current = adapters.pick(net_adapters.list, a)
+  local label = current and adapter_label(current)
+    or a.adapter and ("Fehlt: " .. (a.adapter_name or a.adapter)) or "Netzwerkadapter wählen"
+  ImGui.SetNextItemWidth(ctx, 280)
+  if ImGui.BeginCombo(ctx, "##an_adapter", label) then
+    if ImGui.IsWindowAppearing(ctx) then net_adapters:refresh(reaper.time_precise()) end
+    if #net_adapters.list == 0 then text_dim("Kein Netzwerkadapter verbunden") end
+    for i, e in ipairs(net_adapters.list) do
+      if ImGui.Selectable(ctx, adapter_label(e) .. "##" .. i, e == current) then adapters.choose(a, e); edited_global = true end
+    end
+    ImGui.EndCombo(ctx)
+  end
+  if current then hint("Sendet an " .. current.broadcast) end
+end
+
+local function artnet_section()
+  section("Art-Net Timecode")
+  local x0 = ImGui.GetCursorPosX(ctx)
   row_label("Ziel", x0)
-  local c10, tv = choice("an_t", ARTNET_TARGETS, G.artnet.target)
-  if c10 then G.artnet.target = tv; edited_global = true end
-  if G.artnet.target ~= "ma" then
-    ImGui.SameLine(ctx)
+  local c1, target = choice("an_t", ARTNET_TARGETS, G.artnet.target)
+  if c1 then G.artnet.target = target; edited_global = true end
+  ImGui.SameLine(ctx)
+  if G.artnet.target == "broadcast" then adapter_combo()
+  elseif G.artnet.target == "custom" then
     ImGui.SetNextItemWidth(ctx, 150)
-    local key = G.artnet.target
-    local c11, ip = text_input("an_ip" .. key, GLOBAL, "##an_ip", key == "broadcast" and BROADCAST or "192.168.1.10", G.artnet[key])
-    if c11 then G.artnet[key] = ip; edited_global = true end
+    local c2, ip = text_input("an_ip", GLOBAL, "##an_ip", "192.168.1.10", G.artnet.custom)
+    if c2 then G.artnet.custom = ip; edited_global = true end
+  else
+    ImGui.AlignTextToFramePadding(ctx); text_dim(G.ip)
   end
   row_label("Stream ID", x0)
   ImGui.SetNextItemWidth(ctx, 110)
-  local c14, sid = committed("an_sid", GLOBAL, G.artnet.stream, function(v) return ImGui.InputInt(ctx, "##an_sid", v, 1) end)
-  if c14 then G.artnet.stream = artnet.stream_id(sid); edited_global = true end
+  local c3, sid = committed("an_sid", GLOBAL, G.artnet.stream, function(v) return ImGui.InputInt(ctx, "##an_sid", v, 1) end)
+  if c3 then G.artnet.stream = artnet.stream_id(sid); edited_global = true end
   ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx)
   text_dim("0 = Master. In MA dieselbe Stream ID (Art-Net, Tab Timecode)")
   row_label("Bildrate", x0)
-  local c12, rate = choice("an_r", ARTNET_RATES, S.artnet_rate)
-  if c12 then S.artnet_rate = rate; edited = true end
+  local c4, rate = choice("an_r", ARTNET_RATES, S.artnet_rate)
+  if c4 then S.artnet_rate = rate; edited = true end
   if S.artnet_rate == "auto" then
     ImGui.SameLine(ctx); ImGui.AlignTextToFramePadding(ctx); text_dim(tc.rate_for(R.fps).label .. " fps")
   end
-  ImGui.SetCursorPosX(ctx, x0 + LABEL_W)
-  local c13, sc = switch("an_s", G.artnet.scrub, "Im Stopp die Cursor-Position senden")
-  if c13 then G.artnet.scrub = sc; edited_global = true end
+  local c5, sc = switch("an_s", G.artnet.scrub, "Im Stopp die Cursor-Position senden")
+  if c5 then G.artnet.scrub = sc; edited_global = true end
+end
+
+-- MA-Plugin für die Konsole speichern (ma3ts/plugin_files.lua). ui.export = {ok=, text=} nach dem letzten Versuch,
+-- ui.choosing = offene Ordner-Auswahl
+local function export_plugin(dir)
+  local src = plugin_files.source(SCRIPT_DIR, SCRIPT_VERSION)
+  if not src then
+    ui.export = { ok = false, text = "Plugin-Dateien fehlen: MA3 Timecode Sync neu installieren" }
+    return
+  end
+  local ok, err = plugin_files.save(src, dir)
+  ui.export = { ok = ok, text = ok and ("Gespeichert in " .. dir) or ("Nicht gespeichert: " .. err) }
+end
+
+local function plugin_section()
+  section("grandMA3-Plugin")
+  if ImGui.Button(ctx, "Auf USB-Stick speichern") then
+    ui.export, ui.sticks = nil, plugin_files.sticks()
+    if #ui.sticks == 1 then export_plugin(plugin_files.target(ui.sticks[1].path))
+    elseif #ui.sticks > 1 then ImGui.OpenPopup(ctx, "sticks")
+    else ui.export = { ok = false, text = "Kein USB-Stick mit dem Ordner grandMA3 gefunden. „Speichern unter …“ legt ihn auf einem Stick an." } end
+  end
+  hint("Legt das Plugin auf den Stick, dorthin, wo MA es beim Import sucht: " .. plugin_files.STICK)
+  if ImGui.BeginPopup(ctx, "sticks") then
+    text_dim("Auf welchen Stick?")
+    for _, st in ipairs(ui.sticks) do
+      if ImGui.Selectable(ctx, st.name .. "##" .. st.path) then export_plugin(plugin_files.target(st.path)) end
+    end
+    ImGui.EndPopup(ctx)
+  end
+  ImGui.SameLine(ctx)
+  ImGui.BeginDisabled(ctx, ui.choosing ~= nil)
+  if ImGui.Button(ctx, "Speichern unter …") then
+    local choice_, err = plugin_files.choose_folder()
+    ui.choosing, ui.export = choice_, not choice_ and { ok = false, text = "Nicht gespeichert: " .. err } or nil
+  end
+  ImGui.EndDisabled(ctx)
+  hint("Ordner frei wählen. Auf der Hauptebene eines Laufwerks oder in einem MA-Ordner kommt das Plugin in "
+    .. plugin_files.LIBRARY .. ", sonst direkt in den Ordner.")
+  if ui.export then
+    ImGui.PushStyleColor(ctx, ImGui.Col_Text, ui.export.ok and C.green or C.red)
+    ImGui.TextWrapped(ctx, ui.export.text)
+    ImGui.PopStyleColor(ctx)
+  else
+    text_dim("Version " .. SCRIPT_VERSION .. ": " .. table.concat(plugin_files.FILES, ", "))
+  end
 end
 
 local function tab_settings()
@@ -1120,6 +1237,9 @@ local function tab_settings()
   section("Marker")
   local c6, v6 = switch("skh", S.skip_hash_markers, "Marker ignorieren, die mit # beginnen")
   if c6 then S.skip_hash_markers = v6; edited = true end
+  local c8, v8 = switch("follow_all", S.main.follow_all, "Follow-Cue für alle Marker anlegen")
+  if c8 then S.main.follow_all = v8; edited = true end
+  hint("Jeder Marker bekommt einen Follow-Cue, als stünde ++ am Ende. Gilt für dieses Projekt.")
 
   section("Namen und Tag in MA")
   local x1 = ImGui.GetCursorPosX(ctx)
@@ -1136,12 +1256,15 @@ local function tab_settings()
   if sync_button("Alle Namen neu setzen") then song:rename_all() end
   hint("Benennt Timecode und Sequenzen dieses Projekts nach dem Schema \"Name - Projekt\", auch von Hand vergebene Namen.")
 
-  section("REAPER")
+  artnet_section()
+  plugin_section()
+
+  section("Fenster")
   if not ACTION then
-    text_dim("Fenster beim Start wieder öffnen: Script über die Aktionsliste starten")
+    text_dim("Beim Start von REAPER wieder öffnen: Script über die Aktionsliste starten")
     return
   end
-  local c7, v7 = switch("autostart", ui.autostart, "Beim Start von REAPER wieder öffnen")
+  local c7, v7 = switch("autostart", ui.autostart, "Dieses Fenster beim Start von REAPER wieder öffnen")
   if c7 then
     local ok, err = autostart.set(ACTION, v7)
     ui.autostart = autostart.enabled(ACTION)
@@ -1180,7 +1303,7 @@ local function draw()
   tab_button(1, "Main", #R.markers); ImGui.SameLine(ctx, 0, 4)
   tab_button(2, "Bumps", nb); ImGui.SameLine(ctx, 0, 4)
   tab_button(3, "Timecode"); ImGui.SameLine(ctx, 0, 4)
-  tab_button(4, "Einstellungen")
+  tab_button(TAB_SETTINGS, "Einstellungen")
   ImGui.Spacing(ctx)
   if ui.tab == 1 then tab_main() elseif ui.tab == 2 then tab_bumps()
   elseif ui.tab == 3 then tab_timecode() else tab_settings() end
@@ -1198,7 +1321,18 @@ local function frame()
   local state = reaper.GetPlayState()
   local playing = (state & 1) == 1 or (state & 4) == 4
   local pos = playing and reaper.GetPlayPosition() or reaper.GetCursorPosition()
-  an:tick(now, pos + song.R.offset - song.R.time0, playing, tc.rate(song.S.artnet_rate, song.R.fps), G)
+  if G.artnet.target == "broadcast" and (G.artnet.enabled or ui.tab == TAB_SETTINGS) then
+    net_adapters:tick(now, G.artnet.enabled and an.err ~= nil)
+    -- ohne Wahl gefunden (eindeutig oder bisherige Adresse): merken, damit ein weiterer Adapter daran nichts ändert
+    local found = not G.artnet.adapter and adapters.pick(net_adapters.list, G.artnet)
+    if found then adapters.choose(G.artnet, found); edited_global = true end
+  end
+  an:tick(now, pos + song.R.offset - song.R.time0, playing, tc.rate(song.S.artnet_rate, song.R.fps), G, net_adapters.list)
+  if ui.choosing then
+    local done, folder = plugin_files.poll(ui.choosing)
+    if done then ui.choosing = nil end
+    if folder then export_plugin(plugin_files.target(folder)) end
+  end
 
   local ncol, nvar = push_theme()
   ImGui.SetNextWindowSize(ctx, 760, 680, ImGui.Cond_FirstUseEver)
@@ -1236,7 +1370,7 @@ end
 if MA3TS_TEST then
   local function in_ui_font(f, ...) ImGui.PushFont(ctx, F.regular, 14); local r = f(...); ImGui.PopFont(ctx); return r end
   MA3TS_TEST.api = { song = song, net = net, G = G, artnet = an, frame = frame, set_tab = function(i) ui.tab = i end, ui = ui,
-    switch_width = function(label, tail) return in_ui_font(switch_width, label, tail) end,
+    fixed_width = function(s) return in_ui_font(fixed_width, s) end, adapters = net_adapters,
     text_width = function(s) return in_ui_font(function() return (ImGui.CalcTextSize(ctx, s)) end) end }
   return
 end

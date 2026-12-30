@@ -24,6 +24,9 @@ Timecode-Workflow zwischen Reaper und grandMA3:
   ist 11.1 belegt 11.01, dann 11.001 – immer vor dem nächsten Cue). Verliert der Marker das „++“, bleibt der
   Follow-Cue in MA stehen, und Reaper fragt nach: *Löschen* löscht ihn in MA, *Behalten* lässt ihn stehen
   (bis der Marker wieder „++“ bekommt und erneut verliert).
+  Der Schalter **Follow-Cue für alle Marker anlegen** (Tab *Einstellungen*, pro Song, Standard aus) behandelt jeden
+  Marker so, als stünde „++“ am Ende. Schaltet man ihn wieder aus, fragt Reaper einmal für alle Follow-Cues in MA:
+  *Alle löschen* oder *Alle behalten*.
 - **Cue-Zeiten:** Steuerbefehle im Markernamen, Reihenfolge beliebig: `/f` Cue Fade, `/d` Cue Delay, `++` Follow-Cue.
   Einheit `b` = Beats, `t` = Takte, `s` oder keine = Sekunden (Komma oder Punkt). Beispiel: „more /f3t /d2b ++“ ergibt
   Cue „more“ mit Fade 3 Takte, Delay 2 Beats und Follow-Cue; „/f2,6“ sind 2,6 Sekunden. Jeder Befehl ist ein eigenes
@@ -52,6 +55,13 @@ Reaper  MA3_TimecodeSync.lua  ──UDP 9300 (JSON)──▶  grandMA3  Plugin "
 
 1. `grandma3/ReaperSync.xml` und `grandma3/ReaperSync.lua` nach `gma3_library/datapools/plugins/` kopieren
    (onPC auf dem Mac: `~/MALightingTechnology/gma3_library/datapools/plugins/`; dort liegen sie schon).
+   Für die Konsole geht das aus Reaper: Tab **Einstellungen**, *grandMA3-Plugin*:
+   - **Auf USB-Stick speichern** schreibt beide Dateien auf den eingesteckten Stick, in
+     `grandMA3/gma3_library/datapools/plugins`. Ein Stick zählt, wenn er auf der Hauptebene den Ordner `grandMA3` hat
+     (MA legt ihn an). Bei mehreren Sticks fragt das Fenster nach. macOS fragt beim ersten Mal, ob REAPER auf den Stick
+     zugreifen darf.
+   - **Speichern unter …** öffnet die Ordner-Auswahl. Auf der Hauptebene eines Laufwerks oder in einem MA-Ordner kommt
+     das Plugin in den Plugin-Ordner von MA (er wird angelegt), sonst direkt in den gewählten Ordner.
 2. In MA importieren: `Import Plugin <Nr> /File "ReaperSync.xml"`
 3. `Plugin "ReaperSync"` öffnet den **Netzwerk-Dialog** (eigenes MA-Fenster):
    - **Status:** läuft/gestoppt, gebundene Adresse, letzter Kontakt von Reaper. Aktualisiert sich live.
@@ -94,6 +104,7 @@ Reaper  MA3_TimecodeSync.lua  ──UDP 9300 (JSON)──▶  grandMA3  Plugin "
 4. Folge dem Installer. Er braucht kein Administrator-Passwort und installiert nur für den angemeldeten Benutzer:
    - Script, Module und **LuaSocket** (Universal-Build für Intel und Apple Silicon) nach
      `~/Library/Application Support/REAPER/Scripts/grandMA3 TimecodeTools/`
+   - das grandMA3-Plugin neben das Script (für *Auf USB-Stick speichern*)
    - das grandMA3-Plugin und dieses README nach `~/Library/Application Support/MA3 Timecode Sync/`
    - bei vorhandenem grandMA3 onPC zusätzlich das Plugin nach `~/MALightingTechnology/gma3_library/datapools/plugins/`
    - die REAPER-Aktion „Custom: MA3_TimecodeSync.lua“ (nur wenn REAPER beendet ist; vorher Sicherung von
@@ -148,7 +159,9 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
    zu niedrig, klappt REAPER die Lanes zusammen: das Lineal dann höher ziehen. Schalter aus: Lane leer und versteckt.
    Hinweise: Die Fahnen sind echte Regionen im Projekt. Sie bekommen Regionsnummern und erscheinen im Region/Marker
    Manager; beim Rendern mit *All project regions* würden sie mitgerendert. Braucht REAPER mit Ruler-Lanes (7.79 geprüft).
-4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer), dann **Press** (Note-Start) und
+4. **Bumps** (Tab): Pro Note die Sequenz wählen (Suche nach MA-Name oder Nummer). Ganz oben in der Liste steht der
+   Vorschlag **Auto**: die nächste freie Nummer im Hunderterblock des Songs. Beispiel: Main 1501, Bumps 1502–1504 →
+   1505; ist 1505 in MA schon belegt, 1506. Ohne die Liste aus MA zählen nur die Nummern dieses Songs. Dann **Press** (Note-Start) und
    **Unpress** (Note-Ende). Bei Goto steht daneben die Ziel-Cue-Nummer, für Press und Unpress getrennt. Unpress ohne
    eigene Wahl: *Loslassen* bei Temp, Flash, Swop und Black, sonst *–*. Noten ohne Sequenz oder Press werden ignoriert.
    **Änderung in MA:** Das Tool fragt MA alle 2 s nach den Events der Bump-Tracks. Hat jemand im Timecode die Action
@@ -163,8 +176,8 @@ Den Installer baut `installer/build_pkg.sh` neu (Version aus dem Plugin).
 5. **Sync** klicken oder **Live** einschalten. Die Statuszeile darunter zeigt, ob MA aktuell ist; die volle Meldung des
    letzten Syncs erscheint beim Darüberfahren.
 
-**Fenster beim Start von REAPER wieder öffnen:** Im Tab **Einstellungen** unter *REAPER* den Schalter **Beim Start von
-REAPER wieder öffnen** einschalten. War das Fenster beim Beenden von REAPER offen, öffnet es sich beim nächsten Start
+**Fenster beim Start von REAPER wieder öffnen:** Im Tab **Einstellungen** unter *Fenster* den Schalter **Dieses
+Fenster beim Start von REAPER wieder öffnen** einschalten. War das Fenster beim Beenden von REAPER offen, öffnet es sich beim nächsten Start
 wieder; wurde es vorher geschlossen, bleibt es zu. Dafür trägt das Script oben in `Scripts/__startup.lua` (REAPER führt
 diese Datei beim Start aus) einen eigenen Abschnitt ein; andere Zeilen der Datei bleiben unverändert. Schalter aus
 entfernt den Abschnitt. Position, Größe und Andocken des Fensters merkt sich ReaImGui. Der Schalter braucht das Script
@@ -200,9 +213,16 @@ Tag den alten. Der Tag selbst bleibt im Tag-Pool stehen.
 
 ### Art-Net-Timecode
 
-Oben mit dem Schalter **Art-Net** einschalten; daneben läuft dann die aktuelle Zeit mit.
-Im Tab **Timecode** unter *Art-Net senden*:
-- **Ziel:** MA-IP (aus der Verbindung), Broadcast (z. B. `2.255.255.255` oder `192.168.1.255`) oder eigene IP; Port 6454
+Oben mit dem Schalter **Art-Net TC** einschalten. Die Zeile darunter zeigt die Uhr und das Ziel; sie ist immer da, damit
+der Schalter nicht wandert.
+Im Tab **Einstellungen** unter *Art-Net Timecode*:
+- **Ziel** (Port 6454):
+  - *MA-IP:* die IP aus der Verbindung
+  - *Broadcast:* nur den **Netzwerkadapter** wählen (Name wie in den Systemeinstellungen, dazu seine IP). Die
+    Broadcast-Adresse folgt aus dem Adapter, und die Pakete gehen über ihn hinaus. Bekommt er eine neue IP, gilt die
+    neue Adresse. Fehlt er, meldet das Fenster „nicht verbunden“ und sendet nichts, auch nicht über einen anderen
+    Adapter. Gibt es nur einen Adapter oder passt einer zur Broadcast-Adresse aus Version 4.10, ist er vorgewählt.
+  - *Eigene IP:* eine Adresse von Hand
 - **Stream ID:** 0 bis 255, Standard 0 (Master-Stream). Steht in jedem Paket in Byte 13 (Art-Net 4, Revision DK).
   Gilt für diesen Rechner, wie das Ziel. Senden mehrere Rechner Timecode an ein MA, braucht jeder eine eigene Stream ID.
 - **Bildrate:** Auto (aus dem LTC-Item bzw. Projekt) oder fest 24 / 25 / 29,97 DF / 30 – pro Song gespeichert
@@ -313,12 +333,13 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
 
 ## Getestet (grandMA3 onPC 2.5.1, Reaper 7.79)
 
-- Unit-Tests: `lua tests/run.lua` (1024 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
+- Unit-Tests: `lua tests/run.lua` (1085 Checks), einzeln z. B. `lua tests/run.lua plugin_test` (jede Datei läuft auch
   allein). Ein Test soll bei einer Regression scheitern und nur dann: geprüft werden Fakten (Werte in MA, Zahl der
   Schreibvorgänge, Nummern und IDs in Hinweisen), nicht Sätze oder interne Notizen.
   - `core_test`: Marker, Follow-Marker, Steuerbefehle /f /d, Beats und Takte je Tempo, Bumps, Ziele aus der
-    Song-Nummer, Press und Unpress je Note (Rollen, Ziel-Cues, Reihenfolge bei gleicher Zeit), Sync-Dokument (besteht die Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
-  - `artnet_test`: Art-Net-Paket, Stream ID, Ziel-IP, Timecode-Rechnung (`tc.lua`): 24/25/30 fps, 29,97 Drop-Frame,
+    Song-Nummer, nächste freie Bump-Sequenz, Follow für alle Marker, Press und Unpress je Note (Rollen, Ziel-Cues, Reihenfolge bei gleicher Zeit), Sync-Dokument (besteht die Prüfung des Plugins), Executor-Aufteilung je Wing, Zeiten aus der Tabelle in den Markernamen schreiben und wieder lesen
+  - `artnet_test`: Art-Net-Paket, Stream ID, Ziel, Netzwerkadapter (aus der Ausgabe von `ifconfig` und `networksetup`;
+    Wahl, neue IP, Adapter fehlt, Socket je Adapter), Timecode-Rechnung (`tc.lua`): 24/25/30 fps, 29,97 Drop-Frame,
     gebrochene Bildraten aus Reaper; Sender (Fehler verschwindet beim Ausschalten und bei neuem Ziel; ohne LuaSocket
     nur Anzeige, den Hinweis gibt `net.offline`)
   - `field_test`: Eingabefelder gelten erst beim Verlassen (halb getippte Zahl kommt nie an), abgelehnte Eingabe
@@ -346,15 +367,18 @@ MA verwirft Art-Net-Timecode mit einer anderen Stream ID.
     ändern, Regionen und Marker des Users bleiben, Ausschalten, gelöschte Lane, altes REAPER
   - `autostart_test`: Abschnitt in `__startup.lua` eintragen und entfernen (fremde Zeilen bleiben, leere Datei wird
     gelöscht), Abschnitt ausführen (öffnet nur, wenn das Fenster offen gemerkt ist; Fehler brechen die Datei nicht ab)
+  - `plugin_files_test`: MA-Plugin speichern, in einem temporären Ordner: Sticks erkennen, Zielordner, alte Version
+    ersetzen, schreibgeschützt, Ergebnis der Ordner-Auswahl
 - Installer: `bash tests/postinstall_test.sh` (Dateien wie im Paket, Versionen, Aktion, onPC-Plugin, REAPER läuft,
   veraltete Dateien)
 - Oberfläche: `bash tests/ui_smoke.sh` zeichnet alle Tabs in einer eigenen REAPER-Instanz (braucht REAPER und ReaImGui;
-  die eigene REAPER-Einrichtung bleibt unberührt). Prüft auch, dass der Art-Net-Schalter bei jeder Zeit gleich breit
+  die eigene REAPER-Einrichtung bleibt unberührt). Prüft auch, dass die Uhr bei jeder Zeit gleich breit
   bleibt: Die Schrift hat verschieden breite Ziffern („11“ 12 px, „00“ 16 px), darum steht die Zeit in festen Zellen.
   Prüft auch die Fade-Fahnen im echten REAPER: sechs Fahnen an den erwarteten Stellen (120 BPM 4/4), fünf Marker
   unverändert, kein Undo-Punkt; ausgeschaltet ist die Lane leer und versteckt. Executors aus der echten Analyse
   (Page, Wing, Taste je Bump); Tabelle und *Übernehmen* benennen die echten Marker um (Undo-Schritt); Bumps mit Press
-  Goto 1 / Unpress Goto 2, Abweichung in MA im Tab Bumps, *Alle übernehmen*.
+  Goto 1 / Unpress Goto 2, Abweichung in MA im Tab Bumps, *Alle übernehmen*. Der Test klickt den Vorschlag *Auto* und
+  *Auf USB-Stick speichern* (nachgebauter Stick) an und liest die Netzwerkadapter des Rechners.
 - REAPER 7.79 (isolierte Instanz) mit dem echten Script als Aktion: `Scripts/__startup.lua` läuft beim Start; der Abschnitt
   startet das Script bei `window_open` = 1 (UDP-Sockets offen), bei 0 nicht; ein Fehler weiter unten in der Datei stört
   ihn nicht. Nach regulärem Beenden steht `window_open` = 1 in `reaper-extstate.ini`. `ReverseNamedCommandLookup`
@@ -530,7 +554,9 @@ reaper/ma3ts/protocol.lua     Protokoll beider Seiten: Nachrichten, Sync-Dokumen
 reaper/ma3ts/net.lua          UDP-Client (Heartbeat, Listen, Sync mit Bestätigung, Abfrage der Cue-Zeiten);
                               Ersatz ohne LuaSocket (net.offline)
 reaper/ma3ts/tc.lua           Timecode: Bildraten, Sekunden ↔ hh:mm:ss:ff (29,97 Drop-Frame), Standard-Bildrate
-reaper/ma3ts/artnet.lua       Art-Net-Timecode: Ziel-IP, Paket und Sender
+reaper/ma3ts/artnet.lua       Art-Net-Timecode: Ziel, Paket und Sender
+reaper/ma3ts/adapters.lua     Netzwerkadapter dieses Macs (Name, IP, Broadcast-Adresse)
+reaper/ma3ts/plugin_files.lua MA-Plugin auf einen USB-Stick oder in einen Ordner speichern
 reaper/ma3ts/palette.lua      Farben für Oberfläche und Fade-Fahnen
 reaper/ma3ts/field.lua        Eingabefelder, die erst beim Verlassen gelten
 reaper/ma3ts/flags.lua        Fade-Fahnen als Regionen in der Ruler-Lane „MA3 Fades“

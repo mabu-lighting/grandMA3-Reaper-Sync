@@ -72,6 +72,34 @@ do
     "Cue-GUIDs aus Reaper im Dokument")
 end
 
+---------------------------------------------------------------- Follow-Cue für alle Marker
+do
+  local raw = { { id = "{A}", name = "Intro", t = 1 }, { id = "{B}", name = "Hit /f2 ++", t = 2 } }
+  local m = core.prepare_markers(raw, { follow_all = true })
+  check(m[1].follow == true and m[2].follow == true, "follow_all: jeder Marker hat Follow")
+  check(m[1].name == "Intro" and m[2].name == "Hit" and m[2].fade == 2, "Namen und Zeiten bleiben")
+  m = core.prepare_markers(raw, { follow_all = false })
+  check(m[1].follow == nil and m[2].follow == true, "aus: nur ++")
+end
+
+---------------------------------------------------------------- Nächste freie Bump-Sequenz
+do
+  local in_ma = {}
+  local function next_seq(S) return core.next_seq(S, function(no) return in_ma[no] == true end) end
+  local S = { main = { seq = 1501 }, bumps = { [60] = { seq = 1502 }, [61] = { seq = 1503 }, [62] = { seq = 1504 }, [63] = {} } }
+  eq(next_seq(S), 1505, "Main 1501, Bumps 1502-1504 → 1505")
+  in_ma[1505] = true
+  eq(next_seq(S), 1506, "1505 in MA belegt → 1506")
+  S.bumps[61].seq = nil
+  eq(next_seq(S), 1503, "Lücke zuerst")
+  in_ma[1503] = true
+  eq(next_seq(S), 1506, "Lücke in MA belegt")
+  eq(next_seq({ main = {}, song_no = 15, bumps = {} }), 1502, "ohne Main: aus der Song-Nummer")
+  eq(next_seq({ main = {}, bumps = { [1] = { seq = 40 }, [2] = { seq = 7 } } }), 41, "nur Bumps: nach dem höchsten")
+  eq(next_seq({ main = {}, bumps = {} }), nil, "kein Anhaltspunkt: kein Vorschlag")
+  eq(next_seq({ main = { seq = 1598 }, bumps = { [1] = { seq = 1599 } } }), nil, "Block des Songs voll: kein Vorschlag aus dem nächsten Song")
+end
+
 ---------------------------------------------------------------- Dokument + Pakete
 do
   local doc = core.make_doc({ tc_no = 2, project_name = 'AMG "Reveal"', offset = 10800, duration = 262, main_seq = 39 },

@@ -218,7 +218,7 @@ do
   eq(#song:unfollowed(), 0, "nach dem Löschen keine Nachfrage")
   -- Behalten: keine Nachfrage mehr, im Projekt gespeichert
   answer({ ok = true, msg = "ok", unfollowed = { ["{M}"] = "22.1" } })
-  song:keep_follow("{M}")
+  song:keep_follow({ "{M}" })
   eq(#song:unfollowed(), 0, "behalten: keine Nachfrage")
   eq(E.saved(A).keep_follow["{M}"], true, "Behalten im Projekt gespeichert")
   answer({ ok = true, msg = "ok", unfollowed = { ["{M}"] = "22.1" } })

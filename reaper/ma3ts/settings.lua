@@ -22,6 +22,7 @@ function M.defaults()
     tc_no = nil,          -- neue Projekte haben bewusst kein Ziel
     main = { enabled = true, seq = nil, trigger = protocol.MAIN_TRIGGERS[1],
       fade_unit = "keep", fade = 0, -- Standard-Fade der Main-Cues: keep (in MA unverändert) | id aus core.UNITS
+      follow_all = false,           -- true: jeder Marker bekommt einen Follow-Cue, auch ohne "++"
       flags = true },               -- Fade und Delay als Fahnen in der Ruler-Lane "MA3 Fades" (ma3ts.flags)
     bumps = {},           -- [Tonhöhe] = { seq=, trigger=, cue=, off=, off_cue=, enabled=, label= } (im Projekt: Schlüssel
                           -- als Text); trigger/cue = Press, off/off_cue = Unpress (core.off_of)
@@ -45,7 +46,8 @@ function M.global_defaults()
   return {
     ip = "127.0.0.1", port = protocol.DEFAULT_PORT,
     key = "", -- gemeinsamer Schlüssel mit dem MA-Plugin
-    artnet = { enabled = false, target = "ma", broadcast = "2.255.255.255", custom = "", scrub = true,
+    artnet = { enabled = false, target = "ma", custom = "", scrub = true,
+      adapter = nil, adapter_ip = nil, adapter_name = nil, -- Netzwerkadapter für Broadcast (adapters.choose)
       stream = 0 }, -- stream: Art-Net-Stream-ID (artnet.stream_id), muss zur Eingangszeile in MA passen
   }
 end
